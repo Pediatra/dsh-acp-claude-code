@@ -328,12 +328,13 @@ const SESSION_PREFIX = (process.env.DSH_ACP_SESSION_PREFIX || Math.random().toSt
   .slice(0, 6) || "x";
 
 class AcpSession {
-  constructor({ mode, cwd, effort = DEFAULT_EFFORT, resumeSessionId = null, profile = null }) {
+  constructor({ mode, cwd, effort = DEFAULT_EFFORT, effortRequested = false, resumeSessionId = null, profile = null }) {
     this.id = `s${SESSION_PREFIX}-${nextSession++}`;
     this.mode = mode;
     this.cwd = cwd;
     this.model = DEFAULT_MODEL;
     this.effort = effort;
+    this.effortRequested = effortRequested;
     this.resumeSessionId = resumeSessionId;
     this.profile = profile;
     this.policyDir = null;
@@ -762,6 +763,37 @@ class AcpSession {
     this.writeState();
   }
 
+  /**
+   * Change reasoning effort for the NEXT turn. ACP exposes it as a session config
+   * option, so this applies between turns only: a turn already in flight keeps the
+   * effort it started with, and the adapter is never poked mid-turn.
+   */
+  async setEffort(effort) {
+    const wanted = String(effort ?? "").trim();
+    if (!ALLOWED_EFFORTS.has(wanted)) {
+      throw new Error(`effort must be one of ${[...ALLOWED_EFFORTS].join(", ")} (got ${wanted || "empty"})`);
+    }
+    if (this.status !== "idle") {
+      throw new Error(
+        `session ${this.id} is ${this.status}; effort only changes between turns — wait with deepseek_wait or interrupt with deepseek_cancel first`,
+      );
+    }
+    const res = await this.request(
+      "session/set_config_option",
+      { sessionId: this.sessionId, configId: "reasoning_effort", value: wanted },
+      15_000,
+    );
+    const option = (res?.configOptions || []).find((o) => o.id === "reasoning_effort");
+    const applied = typeof option?.currentValue === "string" ? option.currentValue : wanted;
+    if (option && applied !== wanted) {
+      throw new Error(`adapter kept reasoning_effort=${applied} (requested ${wanted})`);
+    }
+    const previous = this.effort;
+    this.effort = applied;
+    this.writeState();
+    return { ...this.statusPayload(), effort_previous: previous, effort_applied: applied };
+  }
+
   prompt(text) {
     if (this.busy) {
       throw new Error("session is busy; call deepseek_wait to keep waiting, or deepseek_cancel to interrupt the current turn");
@@ -975,7 +1007,8 @@ function sendProgress(progressToken, session, label) {
 async function createSession(args, { resumeSessionId = null } = {}) {
   const mode = args.mode === "read-only" ? "read-only" : "workspace-write";
   const cwd = resolveCwd(args.cwd);
-  const effort = ALLOWED_EFFORTS.has(args.reasoning_effort) ? args.reasoning_effort : DEFAULT_EFFORT;
+  const effortRequested = ALLOWED_EFFORTS.has(args.reasoning_effort);
+  const effort = effortRequested ? args.reasoning_effort : DEFAULT_EFFORT;
   const profile = normalizeProfile(args.profile, cwd);
   if (resumeSessionId) {
     for (const s of sessions.values()) {
@@ -984,10 +1017,12 @@ async function createSession(args, { resumeSessionId = null } = {}) {
       }
     }
   }
-  const session = new AcpSession({ mode, cwd, effort, resumeSessionId, profile });
+  const session = new AcpSession({ mode, cwd, effort, effortRequested, resumeSessionId, profile });
   sessions.set(session.id, session);
   try {
-    await session.init({ configure: !resumeSessionId });
+    // On resume, only push an effort when the caller asked for one: otherwise the
+    // session keeps whatever it had, instead of being forced back to the default.
+    await session.init({ configure: !resumeSessionId || effortRequested });
     session.prompt(applyProfilePrompt(String(args.prompt), profile));
     return session;
   } catch (err) {
@@ -1368,6 +1403,10 @@ async function toolSessions(args) {
 async function toolSend(args, progressToken) {
   let s = findLiveSession(args.session_id);
   let reattached = null;
+  const wantedEffort = typeof args.effort === "string" && args.effort.trim() ? args.effort.trim() : null;
+  if (wantedEffort && !ALLOWED_EFFORTS.has(wantedEffort)) {
+    throw new Error(`effort must be one of ${[...ALLOWED_EFFORTS].join(", ")} (got ${wantedEffort})`);
+  }
   if (!s && isDshSessionId(args.session_id)) {
     // A durable UUID that is no longer live here: reattach instead of failing.
     // The alias died with the process that minted it; the conversation did not.
@@ -1377,7 +1416,7 @@ async function toolSend(args, progressToken) {
       {
         cwd: args.cwd || info.cwd || undefined,
         mode: args.mode || info.mode || "workspace-write",
-        reasoning_effort: args.reasoning_effort,
+        reasoning_effort: wantedEffort || args.reasoning_effort,
         profile: info.profile || args.profile,
         prompt: String(args.message ?? ""),
       },
@@ -1395,19 +1434,39 @@ async function toolSend(args, progressToken) {
     return {
       ...s.statusPayload(),
       busy: true,
-      note: "a turn is still in flight; this message was NOT queued. Wait with deepseek_wait or interrupt with deepseek_cancel first.",
+      note:
+        "a turn is still in flight; this message was NOT queued and effort was NOT changed. Wait with deepseek_wait or interrupt with deepseek_cancel first.",
     };
   }
-  if (!reattached) s.prompt(String(args.message));
+  let effortChange = null;
+  if (!reattached) {
+    if (wantedEffort) {
+      const previous = s.effort;
+      await s.setEffort(wantedEffort);
+      effortChange = { from: previous, to: s.effort };
+    }
+    s.prompt(String(args.message));
+  }
   const wait = resolveWait(args);
   if (wait > 0) await s.waitForTurn(wait, (x) => sendProgress(progressToken, x, "deepseek_send"));
   const payload = s.busy ? s.statusPayload() : s.resultPayload();
   if (reattached) payload.reattached = reattached;
+  if (effortChange) payload.effort_change = effortChange;
   return payload;
 }
 
-async function toolWait(args, progressToken) {
+/**
+ * Change the reasoning effort of a live session between turns. Kept separate from
+ * deepseek_send so a caller can retune a long session without also sending text.
+ */
+async function toolEffort(args) {
   const s = needSession(args.session_id);
+  const effort = String(args.effort ?? "").trim();
+  if (!effort) throw new Error("effort is required");
+  return await s.setEffort(effort);
+}
+
+async function toolWait(args, progressToken) {  const s = needSession(args.session_id);
   const wait = clampWait(args.wait_seconds, DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS);
   if (wait > 0) await s.waitForTurn(wait, (x) => sendProgress(progressToken, x, "deepseek_wait"));
   if (!s.busy) return s.resultPayload();
@@ -1571,6 +1630,11 @@ const TOOLS = [
         prompt: { type: "string", description: "Message to send on resume, e.g. 'Continue de onde parou'" },
         cwd: { type: "string", description: "Must match the session's original cwd (default: project root)" },
         mode: { type: "string", enum: ["read-only", "workspace-write"], description: "workspace-write (default) or read-only" },
+        reasoning_effort: {
+          type: "string",
+          enum: ["off", "low", "high", "max"],
+          description: "Optional. Applied to the resumed session before the prompt's turn; when omitted the session keeps the effort it already had.",
+        },
         profile: PROFILE_SCHEMA,
         verify_command: { type: "string", description: "Optional test of THIS delegated work, not the repo-wide gate. If it fails, the agent gets the error; keep verify_retries=0 for delegated tasks." },
         verify_retries: { type: "number", description: "0-5; default 0 (keep 0 for delegated tasks)" },
@@ -1616,10 +1680,30 @@ const TOOLS = [
           description: "sN alias (per-process) or the durable dsh_session_id (UUID); both are accepted",
         },
         message: { type: "string" },
+        effort: {
+          type: "string",
+          enum: ["off", "low", "high", "max"],
+          description: "Change reasoning effort BEFORE this message's turn. Applies between turns only: it is rejected (and nothing is sent) while a turn is in flight.",
+        },
         wait: { type: "boolean", description: "false (default) = return immediately; true = block here." },
         wait_seconds: { type: "number", description: "0-21600; explicit blocking wait." },
       },
       required: ["session_id", "message"],
+    },
+  },
+  {
+    name: "deepseek_effort",
+    description:
+      "Change the reasoning effort of a live session (off|low|high|max). Applies to the NEXT turn only: an " +
+      "in-flight turn keeps the effort it started with, so this returns an error while the session is busy " +
+      "(use deepseek_cancel first if you must interrupt). No prompt is sent; the context is preserved.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        session_id: { type: "string", description: "sN alias or durable dsh_session_id" },
+        effort: { type: "string", enum: ["off", "low", "high", "max"] },
+      },
+      required: ["session_id", "effort"],
     },
   },
   {
@@ -1744,6 +1828,7 @@ async function callTool(name, args, progressToken) {
     case "deepseek_start_many": return textResult(await toolStartMany(args));
     case "deepseek_resume": return textResult(await toolResume(args, progressToken));
     case "deepseek_send": return textResult(await toolSend(args, progressToken));
+    case "deepseek_effort": return textResult(await toolEffort(args));
     case "deepseek_wait": return textResult(await toolWait(args, progressToken));
     case "deepseek_wait_all": return textResult(await toolWaitAll(args, progressToken));
     case "deepseek_status": return textResult(await toolStatus(args, progressToken));

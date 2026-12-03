@@ -1371,6 +1371,7 @@ async function toolConversations(args) {
 async function toolSend(args, progressToken) {
   let s = findLiveSession(args.session_id);
   let reattached = null;
+  let modelChange = null;
   if (!s && isConversationId(args.session_id)) {
     // A durable conversation id that is not live here: reattach instead of
     // failing. createSession() sends the message as the first turn.
@@ -1394,14 +1395,55 @@ async function toolSend(args, progressToken) {
     };
   }
   if (!s) s = needSession(args.session_id);
-  if (!reattached && s.status === "running") {
-    return { ...s.statusPayload(), busy: true, note: "a turn is still in flight; this message was NOT queued. Wait with agy_wait or interrupt with agy_cancel first." };
+  const wantedModel = typeof args.model === "string" && args.model.trim() ? args.model.trim() : null;
+  const wantedEffort = typeof args.effort === "string" && args.effort.trim() ? args.effort.trim() : null;
+  if (!reattached && wantedEffort && !EFFORTS.includes(wantedEffort)) {
+    throw new Error(`effort must be one of ${EFFORTS.join(", ")} (got ${wantedEffort})`);
   }
-  if (!reattached) s.startTurn(String(args.message));
+  if (!reattached && s.status === "running") {
+    return {
+      ...s.statusPayload(),
+      busy: true,
+      note: (wantedModel || wantedEffort)
+        ? "a turn is still in flight; this message was NOT queued and the model/effort was NOT changed. Wait with agy_wait or interrupt with agy_cancel first."
+        : "a turn is still in flight; this message was NOT queued. Wait with agy_wait or interrupt with agy_cancel first.",
+    };
+  }
+  if (!reattached && (wantedModel || wantedEffort)) {
+    // model/effort are baked into the spawned process, so an idle session can only
+    // change them by respawning with --conversation: same history, new flags.
+    const targetModel = wantedModel ? normalizeModel(wantedModel) : s.model;
+    const level = effortFromModel(targetModel);
+    const targetEffort = level || (wantedEffort ? wantedEffort : s.effort);
+    if (targetModel !== s.model || targetEffort !== s.effort) {
+      const conversationId = s.conversationId;
+      const previous = { model: s.model, effort: s.effort };
+      const carry = { cwd: args.cwd || s.cwd, mode: args.mode || s.mode, profile: s.profile };
+      if (!conversationId) {
+        throw new Error("session has no conversation_id yet; wait for the first turn before changing model/effort");
+      }
+      s.close();
+      sessions.delete(s.id);
+      s = await createSession(
+        {
+          cwd: carry.cwd,
+          mode: carry.mode,
+          model: targetModel,
+          effort: targetEffort,
+          profile: carry.profile,
+          prompt: String(args.message ?? ""),
+        },
+        { conversationId },
+      );
+      modelChange = { previous, now: { model: s.model, effort: s.effort }, conversation_id: conversationId };
+    }
+  }
+  if (!reattached && !modelChange) s.startTurn(String(args.message));
   const wait = clampWait(args.wait_seconds, args.wait ? DEFAULT_WAIT_SECONDS : 0, MAX_WAIT_SECONDS);
   if (wait > 0) await s.waitForTurn(wait, (x) => sendProgress(progressToken, x, "agy_send"));
   const payload = s.status !== "running" ? s.resultPayload() : s.statusPayload();
   if (reattached) payload.reattached = reattached;
+  if (modelChange) payload.model_change = modelChange;
   return payload;
 }
 
@@ -1610,7 +1652,7 @@ const TOOLS = [
   },
   {
     name: "agy_send",
-    description: "Send a follow-up message to an existing agy session (resumes the process if it was idle-closed). Returns busy if a turn is still running. session_id accepts either the sN alias or the durable conversation_id: a conversation id that is no longer live in this bridge process is resumed automatically and the reply carries reattached=... .",
+    description: "Send a follow-up message to an existing agy session (resumes the process if it was idle-closed). Returns busy if a turn is still running. session_id accepts either the sN alias or the durable conversation_id: a conversation id that is no longer live in this bridge process is resumed automatically and the reply carries reattached=... . Passing model/effort on an IDLE session respawns it with --conversation (same history, new flags) and the reply carries model_change=...; mid-turn they are refused, never applied silently.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1619,6 +1661,12 @@ const TOOLS = [
           description: "sN alias (per-process) or the durable conversation_id (UUID); both are accepted",
         },
         message: { type: "string" },
+        model: { type: "string", description: "Optional. Model for the next turn; on an idle session it respawns the conversation with this model. Free levels: hydrogen|neon (bare = high)." },
+        effort: {
+          type: "string",
+          enum: ["low", "medium", "high", "xhigh", "max"],
+          description: "Optional. Ignored when the model id already carries the level (gemini-4-neon-high etc.).",
+        },
         wait: { type: "boolean", description: "false (default) = return immediately; true = block here." },
         wait_seconds: { type: "number", description: "0-3600; explicit blocking wait." },
       },
