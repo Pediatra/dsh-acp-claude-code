@@ -47,7 +47,7 @@ const MAX_WAIT_SECONDS = 21_600;
 const MAX_PARALLEL = 12;
 const RESULT_MAX_CHARS = 20_000;
 
-const SANDBOXES = new Set(["read-only", "workspace-write"]);
+const SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
 const DEFAULT_SANDBOX = "read-only";
 const EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 
@@ -192,6 +192,11 @@ class CodexSession {
     }
     args.push("--json", "--skip-git-repo-check");
     args.push("-c", `sandbox_mode="${this.sandbox}"`);
+    if (this.sandbox === "danger-full-access") {
+      // Em `codex exec` não há humano para aprovar; sem isso os comandos são
+      // rejeitados e o agente parece "burro". O sandbox já foi desligado acima.
+      args.push("-c", 'approval_policy="never"');
+    }
     if (this.model) args.push("-m", this.model);
     if (this.effort) args.push("-c", `model_reasoning_effort="${this.effort}"`);
     if (this.sandbox === "workspace-write" && this.profile?.writable_dirs?.length) {
@@ -468,6 +473,9 @@ class CodexSession {
       model: this.model,
       reasoning_effort: this.effort,
       sandbox: this.sandbox,
+      ...(this.sandbox === "danger-full-access"
+        ? { sandbox_warning: "commands run WITHOUT sandbox: file writes and network are unrestricted" }
+        : {}),
       profile: profileSummary(this.profile),
       elapsed_seconds: this.elapsedSeconds(),
       stop_reason: this.stopReason,
@@ -994,7 +1002,12 @@ const TOOLS = [
         cwd: { type: "string", description: "Working directory (default: CODEX_WORKSPACE or the bridge cwd)." },
         model: { type: "string", description: "Codex model id; omit to inherit ~/.codex/config.toml." },
         effort: { type: "string", enum: [...EFFORTS], description: "model_reasoning_effort for the turn." },
-        sandbox: { type: "string", enum: [...SANDBOXES], description: "read-only (default) or workspace-write." },
+        sandbox: {
+          type: "string",
+          enum: [...SANDBOXES],
+          description:
+            "read-only (default), workspace-write, or danger-full-access (no sandbox: needed for podman/docker and anything that writes outside the workspace; commands run unrestricted).",
+        },
         profile: PROFILE_SCHEMA,
         verify_command: { type: "string" },
         verify_retries: { type: "number" },
