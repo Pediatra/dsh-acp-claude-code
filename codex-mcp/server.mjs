@@ -1209,8 +1209,11 @@ function replyError(id, error) {
 async function handleRequest(msg) {
   const { id, method, params } = msg;
   if (method === "initialize") {
+    // Clientes recentes validam protocolVersion como string (spec date). Ecoar o
+    // que o cliente pediu evita recusa; o fallback é a revisão que usamos.
+    const requested = typeof params?.protocolVersion === "string" ? params.protocolVersion : null;
     return reply(id, {
-      protocolVersion: 1,
+      protocolVersion: requested || "2025-06-18",
       capabilities: { tools: {} },
       serverInfo: { name: "codex-mcp", version: VERSION },
     });
