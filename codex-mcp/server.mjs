@@ -70,7 +70,9 @@ const RESULT_MAX_CHARS = 20_000;
 const SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
 // Rodando no host via host-spawn, a cerca passa a ser o filtro de caminhos (o
 // mesmo esquema do DSH), não o landlock — sem isso o podman continua bloqueado.
-const DEFAULT_SANDBOX = HOST_SPAWN ? "danger-full-access" : "read-only";
+const DEFAULT_SANDBOX = HOST_SPAWN ? "workspace-write" : "read-only";
+const PODMAN_SOCKET = `/run/user/${typeof process.getuid === "function" ? process.getuid() : 1000}/podman/podman.sock`;
+const hasPodmanSocket = () => existsSync(PODMAN_SOCKET);
 const EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 
 const sessions = new Map();
@@ -251,10 +253,21 @@ class CodexSession {
     }
     args.push("--json", "--skip-git-repo-check");
     args.push("-c", `sandbox_mode="${this.sandbox}"`);
+    // Em `codex exec` não há humano para aprovar: sem isso, comando que o Codex
+    // classifica como escalação (socket/rede) é rejeitado antes de rodar.
+    args.push("-c", 'approval_policy="never"');
     if (this.model) args.push("-m", this.model);
     if (this.effort) args.push("-c", `model_reasoning_effort="${this.effort}"`);
-    if (this.sandbox === "workspace-write" && this.profile?.writable_dirs?.length) {
-      args.push("-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(this.profile.writable_dirs)}`);
+    if (this.sandbox === "workspace-write") {
+      const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
+      const roots = [
+        ...(this.profile?.writable_dirs ?? []),
+        `/run/user/${uid}`,
+        join(HOME, ".local", "share", "containers"),
+      ];
+      args.push("-c", `sandbox_workspace_write.writable_roots=${JSON.stringify([...new Set(roots)])}`);
+      // O podman remoto fala por socket unix; sem rede liberada o Codex bloqueia.
+      args.push("-c", 'sandbox_workspace_write.network_access=true');
     }
     args.push("-");
     return args;
@@ -282,12 +295,24 @@ class CodexSession {
     this.writeState();
 
     const args = this.argsForTurn(resume);
-    const text = applyProfilePrompt(String(prompt ?? ""), this.profile);
+    let text = applyProfilePrompt(String(prompt ?? ""), this.profile);
+    if (this.sandbox === "workspace-write" && hasPodmanSocket()) {
+      text =
+        "Containers: use `podman --remote ...` (socket do host em " +
+        PODMAN_SOCKET +
+        "; `podman` sem --remote falha dentro do sandbox).\n\n" +
+        text;
+    }
     const env = {
       ...process.env,
       NO_COLOR: "1",
       CODEX_HOME: process.env.CODEX_HOME || CODEX_HOME,
     };
+    if (this.sandbox === "workspace-write" && hasPodmanSocket()) {
+      // Delegar ao podman.service do host: dentro do sandbox o newuidmap é
+      // barrado por PR_SET_NO_NEW_PRIVS (por isso o socket).
+      env.CONTAINER_HOST = `unix://${PODMAN_SOCKET}`;
+    }
 
     // Dentro do container o codex não tem podman nem o python do projeto; via
     // host-spawn ele roda no host, com o filtro de caminhos como cerca.
