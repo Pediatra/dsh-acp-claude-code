@@ -99,9 +99,15 @@ codex-wait 01a25891-aa33-7442-8b98-4db3e08079be --timeout 3600
 
 ## Sandbox e efusão
 
-- `sandbox: "read-only"` (default) ou `"workspace-write"`. Vai por
-  `-c sandbox_mode="…"`, então vale também no `resume` (que não aceita
-  `--sandbox`).
+- `sandbox: "read-only"` (default), `"workspace-write"` ou
+  `"danger-full-access"`. Vai por `-c sandbox_mode="…"`, então vale também no
+  `resume` (que não aceita `--sandbox`).
+- **`danger-full-access` desliga o sandbox**: escrita e rede sem restrição, e
+  é o único modo em que `podman`/`docker` funcionam (o rootless precisa escrever
+  em `/run/user/<uid>/libpod`, que o sandbox monta read-only). Nesse modo a
+  ponte também passa `approval_policy="never"`, senão em `exec` os comandos são
+  rejeitados por falta de quem aprove. O payload traz `sandbox_warning`.
+  Use só num thread de execução; análise continua em `read-only`.
 - Com `workspace-write`, `profile.writable_dirs` vira
   `sandbox_workspace_write.writable_roots`.
 - `profile.forbidden_paths` entra no prompt como proibição explícita: o sandbox
