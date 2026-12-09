@@ -40,6 +40,16 @@ const CODE_MODE_HOST = join(dirname(CODEX_BIN), "codex-code-mode-host");
 const STATE_DIR = join(HOME, ".local", "state", "codex-mcp");
 const SESSIONS_DIR = join(STATE_DIR, "sessions");
 const ALIAS_INDEX = join(STATE_DIR, "aliases.jsonl");
+const POLICY_DIR = join(STATE_DIR, "policy");
+const POLICY_SCRIPT = join(POLICY_DIR, "host-spawn-policy.mjs");
+
+// O Claude Code roda dentro do distrobox `claude`, que não tem podman nem o
+// python do projeto. O DSH resolve isso executando via host-spawn (com um
+// filtro de caminhos). Fazemos o mesmo: se estivermos num container e o
+// host-spawn existir, o codex roda NO HOST.
+const HOST_SPAWN =
+  process.env.CODEX_HOST_SPAWN ||
+  (existsSync("/run/.containerenv") && existsSync("/usr/bin/host-spawn") ? "/usr/bin/host-spawn" : null);
 
 const DEFAULT_CWD = process.env.CODEX_WORKSPACE || process.cwd();
 const DEFAULT_WAIT_SECONDS = 600;
@@ -47,8 +57,10 @@ const MAX_WAIT_SECONDS = 21_600;
 const MAX_PARALLEL = 12;
 const RESULT_MAX_CHARS = 20_000;
 
-const SANDBOXES = new Set(["read-only", "workspace-write"]);
-const DEFAULT_SANDBOX = "read-only";
+const SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
+// Rodando no host via host-spawn, a cerca passa a ser o filtro de caminhos (o
+// mesmo esquema do DSH), não o landlock — sem isso o podman continua bloqueado.
+const DEFAULT_SANDBOX = HOST_SPAWN ? "danger-full-access" : "read-only";
 const EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 
 const sessions = new Map();
@@ -86,6 +98,112 @@ function clampWait(explicit, fallback, max) {
 function resolveWait(args) {
   if (args.wait_seconds !== undefined) return clampWait(args.wait_seconds, 0, MAX_WAIT_SECONDS);
   return args.wait ? DEFAULT_WAIT_SECONDS : 0;
+}
+
+
+const POLICY_SOURCE = `#!/usr/bin/env node
+// Filtro de caminhos para execução no host via host-spawn (equivalente ao do dsh-acp).
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { sep } from "node:path";
+
+const REAL = process.env.CODEX_REAL_HOST_SPAWN || "/usr/bin/host-spawn";
+const POLICY_PATH = process.env.CODEX_POLICY_FILE;
+const args = process.argv.slice(2);
+
+function fail(message) {
+  process.stderr.write("host-spawn policy: " + message + "\\n");
+  process.exit(126);
+}
+
+function realpath(value) {
+  try {
+    return realpathSync(value);
+  } catch {
+    return value;
+  }
+}
+
+const inside = (value, root) => value === root || value.startsWith(root + sep);
+
+let policy = null;
+if (POLICY_PATH && existsSync(POLICY_PATH)) {
+  try {
+    policy = JSON.parse(readFileSync(POLICY_PATH, "utf8"));
+  } catch {
+    fail("cannot read policy");
+  }
+}
+
+if (policy) {
+  const cwd = realpath(policy.cwd || ".");
+  const forbidden = (policy.forbidden_paths || []).map(realpath);
+  const writable = (policy.writable_dirs || []).map(realpath);
+  const joined = args.join(" ");
+
+  for (const path of forbidden) {
+    for (const token of joined.split(/\\s+/)) {
+      const clean = token.replace(/^[\"']|[\"']$/g, "");
+      if (clean === path || clean.startsWith(path + sep)) fail("forbidden path: " + path);
+    }
+  }
+
+  const allowMount = (src) => {
+    const value = realpath(src);
+    if (forbidden.some((root) => inside(value, root))) return false;
+    return inside(value, cwd) || writable.some((root) => inside(value, root));
+  };
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    let spec = null;
+    if ((arg === "-v" || arg === "--volume") && index + 1 < args.length) spec = args[index + 1];
+    else if (arg.startsWith("--volume=")) spec = arg.split("=").slice(1).join("=");
+    else if (arg === "--mount" && index + 1 < args.length) {
+      const match = /(?:source|src)=([^,]+)/.exec(args[index + 1]);
+      if (match) spec = match[1];
+    } else if (arg.startsWith("--mount")) {
+      const match = /(?:source|src)=([^,]+)/.exec(arg);
+      if (match) spec = match[1];
+    }
+    if (spec) {
+      const src = spec.split(":")[0];
+      if (!allowMount(src)) fail("mount source outside allowed dirs: " + src);
+    }
+  }
+}
+
+const result = spawnSync(REAL, args, { stdio: "inherit" });
+process.exit(result.status ?? 126);
+`;
+
+function ensurePolicyScript() {
+  try {
+    mkdirSync(POLICY_DIR, { recursive: true, mode: 0o700 });
+    const current = existsSync(POLICY_SCRIPT) ? readFileSync(POLICY_SCRIPT, "utf8") : "";
+    if (current !== POLICY_SOURCE) writeFileSync(POLICY_SCRIPT, POLICY_SOURCE, { mode: 0o700 });
+  } catch (err) {
+    log("policy script unavailable:", err.message);
+  }
+  return POLICY_SCRIPT;
+}
+
+function writePolicy(session) {
+  try {
+    mkdirSync(POLICY_DIR, { recursive: true, mode: 0o700 });
+    const file = join(POLICY_DIR, `${session.id}.json`);
+    writeJsonAtomic(file, {
+      cwd: session.cwd,
+      writable_dirs: session.profile?.writable_dirs ?? [],
+      forbidden_paths: session.profile?.forbidden_paths ?? [],
+      sandbox: session.sandbox,
+      at: nowIso(),
+    });
+    return file;
+  } catch (err) {
+    log("policy write failed:", err.message);
+    return "";
+  }
 }
 
 function resolveCwd(raw) {
@@ -230,7 +348,23 @@ class CodexSession {
       CODEX_HOME: process.env.CODEX_HOME || CODEX_HOME,
     };
 
-    this.proc = spawn(CODEX_BIN, args, { cwd: this.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    // Dentro do container o codex não tem podman nem o python do projeto; via
+    // host-spawn ele roda no host, com o filtro de caminhos como cerca.
+    let command = CODEX_BIN;
+    let commandArgs = args;
+    if (HOST_SPAWN) {
+      // Projetos com venv: sem isso o python do host não tem numpy/pytest.
+      const venvBin = join(this.cwd, ".venv", "bin");
+      if (existsSync(venvBin)) env.PATH = `${venvBin}:${env.PATH ?? ""}`;
+      env.CODEX_REAL_HOST_SPAWN = HOST_SPAWN;
+      env.CODEX_POLICY_FILE = writePolicy(this);
+      // O shebang não resolve: o container do Claude não tem `node` no PATH.
+      const script = ensurePolicyScript();
+      command = process.execPath;
+      commandArgs = [script, "-no-pty", CODEX_BIN, ...args];
+    }
+
+    this.proc = spawn(command, commandArgs, { cwd: this.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
     this.proc.stdin.on("error", () => {});
     this.proc.stdin.end(text);
     this.proc.stdout.setEncoding("utf8");

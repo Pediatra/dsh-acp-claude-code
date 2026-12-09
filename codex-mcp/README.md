@@ -97,6 +97,30 @@ codex-wait <thread_id> [mais ids] [--timeout S] [--max-output N]
 codex-wait 01a25891-aa33-7442-8b98-4db3e08079be --timeout 3600
 ```
 
+## Execução no host (paridade com o dsh)
+
+O Claude Code roda dentro do distrobox `claude`, que não tem podman nem o python
+do projeto. O `dsh-acp` resolve isso executando via `host-spawn` com um filtro
+de caminhos. O `codex-mcp` faz o mesmo automaticamente:
+
+- detecta container (`/run/.containerenv`) + `host-spawn` presente → **o codex
+  roda no host**;
+- cada turno materializa um `policy.json` (`~/.local/state/codex-mcp/policy/`)
+  e o spawn passa por `host-spawn-policy.mjs`, que recusa comando citando
+  `forbidden_paths` e recusa mounts (`-v/--volume/--mount`) fora de
+  `cwd + writable_dirs`, igual ao wrapper do `dsh-acp`;
+- nesse modo o sandbox do próprio codex vai desligado
+  (`danger-full-access` + `approval_policy="never"`), porque o landlock
+  bloqueia o `host-spawn`; **a cerca passa a ser o filtro de caminhos**, não o
+  kernel.
+
+Se `<cwd>/.venv/bin` existir, entra no PATH do turno. Desligar tudo isso:
+`CODEX_HOST_SPAWN=""` no env do MCP.
+
+Limite honesto: o filtro é heurístico (olha a linha de comando), não um
+sandbox — quem escreve `python -c "open('/etc/passwd')"` escapa. É o mesmo
+nível de proteção que o DeepSeek tem hoje.
+
 ## Sandbox e efusão
 
 - `sandbox: "read-only"` (default) ou `"workspace-write"`. Vai por
