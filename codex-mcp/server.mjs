@@ -36,8 +36,16 @@ let nextSession = 1;
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const HOME = homedir();
 const CODEX_HOME = process.env.CODEX_HOME || join(HOME, ".codex");
-const CODEX_BIN =
-  process.env.CODEX_BIN || join(HOME, ".local", "share", "codex-mcp", "bin", "codex");
+function defaultCodexBin() {
+  // Ordem: env → CLI oficial instalado pelo usuário → binário extraído do app
+  // (legado) → o que estiver no PATH.
+  const official = join(HOME, ".local", "bin", "codex");
+  if (existsSync(official)) return official;
+  const legacy = join(HOME, ".local", "share", "codex-mcp", "bin", "codex");
+  if (existsSync(legacy)) return legacy;
+  return "codex";
+}
+const CODEX_BIN = process.env.CODEX_BIN || defaultCodexBin();
 const CODE_MODE_HOST = join(dirname(CODEX_BIN), "codex-code-mode-host");
 const STATE_DIR = join(HOME, ".local", "state", "codex-mcp");
 const SESSIONS_DIR = join(STATE_DIR, "sessions");
