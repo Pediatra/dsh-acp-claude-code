@@ -1,15 +1,18 @@
 # dsh-acp-claude-code
 
-Dois bridges MCP para o **Claude Code** orquestrar agentes externos:
+Três bridges MCP para o **Claude Code** orquestrar agentes externos:
 
 ```
-Claude Code ──MCP──> dsh-acp ──ACP──> DeepSeek Harness (deepseek-v4.1-flash)
+Claude Code ──MCP──> dsh-acp   ──ACP────────> DeepSeek Harness (deepseek-v4.1-flash)
      │
-     └────MCP──> agy-mcp ──stream-json──> agy / Gemini 3.8 Flash
+     ├────MCP──> agy-mcp   ──stream-json──> agy / Gemini
+     │
+     └────MCP──> codex-mcp ──exec --json──> Codex CLI (OpenAI)
 ```
 
 - **`dsh-acp`** — expõe sessões do [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) via ACP oficial (`dsh --profile acp`), com sandbox de escrita do DSH.
 - **`agy-mcp`** — expõe o [Antigravity CLI](https://antigravity.google/) (`agy`), com confinamento real por `bubblewrap`.
+- **`codex-mcp`** — expõe o [Codex CLI](https://developers.openai.com/codex) (`codex exec`), um processo por turno com thread durável.
 
 Os dois foram feitos para o mesmo padrão: o Claude dispara agentes, recebe
 `session_id`, espera o resultado numa chamada longa (que o Claude Code põe em
@@ -62,6 +65,10 @@ dsh-acp/     # copie para ~/.local/share/dsh-acp-mcp/
 agy-mcp/     # copie para ~/.local/share/agy-mcp/
   server.mjs
   bin/agy-wait
+  README.md
+codex-mcp/   # copie para ~/.local/share/codex-mcp/
+  server.mjs
+  bin/install-codex.sh
   README.md
 ```
 

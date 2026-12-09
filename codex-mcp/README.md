@@ -1,0 +1,89 @@
+# codex-mcp
+
+Ponte MCP (stdio) entre o **Claude Code** e o **Codex CLI** (OpenAI), nos mesmos
+moldes do `agy-mcp`: `codex_start` / `codex_send` / `codex_resume` /
+`codex_wait` / `codex_status` / `codex_result` / `codex_cancel` / `codex_close`.
+
+Sem chave de API: usa o login do Codex em `~/.codex/auth.json` (plano ChatGPT)
+ou o `OPENAI_API_KEY` que já estiver configurado.
+
+## Requisitos
+
+- Node 20+ (o mesmo do `dsh-acp-mcp`).
+- Binário do Codex. O app **Codex Desktop** já traz um embutido (estático):
+  `bin/install-codex.sh` copia de `/usr/lib/chatgpt/resources/codex` (dentro do
+  distrobox `codex`) para `~/.local/share/codex-mcp/bin/codex`.
+- Login feito no app (`~/.codex/auth.json` existe).
+
+```bash
+cd /caminho/do/repo
+./codex-mcp/bin/install-codex.sh          # extrai e mostra a versão
+./codex-mcp/bin/install-codex.sh          # rode de novo após atualizar o app
+```
+
+> É um build alpha embutido no app (hoje `codex-cli 0.174.0-alpha.17`). Se o
+> caminho mudar numa atualização, o script avisa — não há download automático.
+
+## Registrar
+
+```bash
+cd /caminho/do/projeto
+
+claude mcp add codex --scope local \
+  -e CODEX_WORKSPACE=/caminho/do/projeto \
+  -- /var/home/USER/.local/share/dsh-acp-mcp/node/bin/node \
+     /var/home/USER/.local/share/codex-mcp/server.mjs
+
+claude mcp get codex   # Connected
+```
+
+No Desktop: sessão nova ou `/mcp reconnect codex`.
+
+## Tools
+
+| Tool | O que faz |
+|---|---|
+| `codex_start(prompt, cwd?, model?, effort?, sandbox?, profile?, verify_command?, wait?, wait_seconds?)` | abre uma sessão e volta com `session_id` + `thread_id` |
+| `codex_start_many(tasks[])` | N sessões em paralelo numa chamada (máx. 12) |
+| `codex_resume(thread_id, prompt, ...)` | retoma um thread por UUID (sobrevive a restart) |
+| `codex_send(session_id, message, model?, effort?, sandbox?, wait?, wait_seconds?)` | follow-up; muda model/effort/sandbox no **próximo** turno |
+| `codex_wait(session_id, wait_seconds?)` | bloqueia até o turno terminar (default 10 min, máx. 6h) |
+| `codex_wait_all(session_ids[], wait_seconds?, full?)` | espera todas em paralelo |
+| `codex_status(session_id, wait_seconds?)` | compacto: estado, última tool, usage, preview |
+| `codex_result(session_id, max_chars?)` | output acumulado (default 20k) |
+| `codex_verify(session_id, command, retries?, ...)` | roda teste, devolve exit code e reenvia o erro |
+| `codex_cancel(session_id)` | interrompe o turno, devolve parcial; o thread segue resumível |
+| `codex_close(session_id)` | esquece a sessão (não apaga o thread) |
+| `codex_list()` | sessões vivas neste processo |
+| `codex_threads(limit?)` | threads persistidos em `~/.codex/sessions` |
+
+## Arquitetura (diferente do agy)
+
+`codex exec` é **um processo por turno**. Então "sessão viva" aqui é o
+`thread_id` + o processo em voo. Consequências:
+
+- `codex_send` abre um processo novo com `codex exec resume <thread_id>`; o
+  contexto vem do thread, não de um processo longo.
+- `codex_cancel` mata o processo; o thread permanece e pode ser retomado.
+- Não há TTL de processo ocioso: nada fica rodando entre turnos.
+- O bridge espera o processo morrer antes de liberar o status — o Codex segura
+  um lock do thread-store enquanto está vivo, e soltar cedo faz o próximo turno
+  falhar com `already has an active writer`.
+
+## Sandbox e efusão
+
+- `sandbox: "read-only"` (default) ou `"workspace-write"`. Vai por
+  `-c sandbox_mode="…"`, então vale também no `resume` (que não aceita
+  `--sandbox`).
+- Com `workspace-write`, `profile.writable_dirs` vira
+  `sandbox_workspace_write.writable_roots`.
+- `profile.forbidden_paths` entra no prompt como proibição explícita: o sandbox
+  do Codex não tem lista de bloqueio por caminho. Para confinamento real, rode a
+  ponte sob `bwrap` como o `agy-mcp` faz.
+- `model`/`effort` só são passados quando pedidos; sem eles o Codex herda
+  `~/.codex/config.toml` (hoje `gpt-6.2-sol`, effort `high`).
+
+## Cota
+
+Consome o **plano ChatGPT** do `~/.codex/auth.json` — a mesma cota do app Codex.
+Para isolar, use `OPENAI_API_KEY` (cobrança por token) em vez do login.
