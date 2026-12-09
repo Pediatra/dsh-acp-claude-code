@@ -10,9 +10,13 @@ ou o `OPENAI_API_KEY` que já estiver configurado.
 ## Requisitos
 
 - Node 20+ (o mesmo do `dsh-acp-mcp`).
-- Binário do Codex. O app **Codex Desktop** já traz um embutido (estático):
-  `bin/install-codex.sh` copia de `/usr/lib/chatgpt/resources/codex` (dentro do
-  distrobox `codex`) para `~/.local/share/codex-mcp/bin/codex`.
+- Binário do Codex **e** o `codex-code-mode-host`. O app **Codex Desktop** já
+  traz os dois embutidos: `bin/install-codex.sh` copia de
+  `/usr/lib/chatgpt/resources/` (dentro do distrobox `codex`) para
+  `~/.local/share/codex-mcp/bin/`.
+  Sem o `codex-code-mode-host` o Codex **conversa mas não executa ferramenta**
+  (falha fechada); o `codex_start` devolve `code_mode_host: false` e um
+  `warning` nesse caso.
 - Login feito no app (`~/.codex/auth.json` existe).
 
 ```bash

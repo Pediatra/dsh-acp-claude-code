@@ -36,6 +36,7 @@ const HOME = homedir();
 const CODEX_HOME = process.env.CODEX_HOME || join(HOME, ".codex");
 const CODEX_BIN =
   process.env.CODEX_BIN || join(HOME, ".local", "share", "codex-mcp", "bin", "codex");
+const CODE_MODE_HOST = join(dirname(CODEX_BIN), "codex-code-mode-host");
 const STATE_DIR = join(HOME, ".local", "state", "codex-mcp");
 const SESSIONS_DIR = join(STATE_DIR, "sessions");
 const ALIAS_INDEX = join(STATE_DIR, "aliases.jsonl");
@@ -476,6 +477,7 @@ class CodexSession {
       output_chars: this.output.length,
       usage: this.usage,
       error: this.error,
+      code_mode_host: existsSync(CODE_MODE_HOST),
       state_file: this.threadId ? statePath(this.threadId) : null,
       resume_command: this.threadId ? `codex exec resume ${this.threadId}` : null,
     };
@@ -658,7 +660,13 @@ async function toolStart(args, progressToken) {
   await session.waitForThreadId(5000);
   const wait = resolveWait(args);
   if (wait > 0) await waitAndVerify(session, args, wait, progressToken, "codex_start");
-  return finishPayload(session);
+  const payload = finishPayload(session);
+  if (!existsSync(CODE_MODE_HOST)) {
+    payload.warning =
+      `codex-code-mode-host not found at ${CODE_MODE_HOST}: the agent can chat but cannot run tools. ` +
+      "Run bin/install-codex.sh to copy it from the Codex app.";
+  }
+  return payload;
 }
 
 async function toolStartMany(args) {
@@ -1241,6 +1249,8 @@ function main() {
   ensureDirs();
   if (!existsSync(CODEX_BIN)) {
     log(`codex binary not found at ${CODEX_BIN}; run bin/install-codex.sh`);
+  } else if (!existsSync(CODE_MODE_HOST)) {
+    log(`codex-code-mode-host not found at ${CODE_MODE_HOST}; tool execution will fail closed`);
   }
   process.stdin.setEncoding("utf8");
   let buffer = "";

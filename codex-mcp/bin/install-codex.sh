@@ -10,7 +10,11 @@ set -euo pipefail
 
 DEST="${CODEX_MCP_BIN_DIR:-$HOME/.local/share/codex-mcp/bin}"
 CONTAINER="${CODEX_CONTAINER:-codex}"
-SRC="${CODEX_APP_BINARY:-/usr/lib/chatgpt/resources/codex}"
+RESOURCES="${CODEX_APP_RESOURCES:-/usr/lib/chatgpt/resources}"
+SRC="${CODEX_APP_BINARY:-$RESOURCES/codex}"
+# O `codex` sozinho só conversa: sem o code-mode host ele falha fechado e não
+# executa ferramenta nenhuma. Estes são os companheiros que o app instala.
+HELPERS=("codex-code-mode-host")
 
 mkdir -p "$DEST"
 
@@ -30,4 +34,19 @@ fi
 
 install -m 0755 "$tmp" "$DEST/codex"
 echo "instalado em $DEST/codex"
+
+for helper in "${HELPERS[@]}"; do
+  helper_src="$RESOURCES/$helper"
+  helper_tmp="$(mktemp -p /tmp "helper-$helper.XXXXXX")"
+  if command -v distrobox >/dev/null 2>&1 && [ -n "${CONTAINER:-}" ]; then
+    if distrobox enter "$CONTAINER" -- bash -lc "test -x '$helper_src' && cp '$helper_src' '$helper_tmp'" 2>/dev/null; then
+      install -m 0755 "$helper_tmp" "$DEST/$helper"
+      echo "instalado em $DEST/$helper"
+    else
+      echo "aviso: $helper_src não existe no container; siga sem ele" >&2
+    fi
+  fi
+  rm -f "$helper_tmp"
+done
+
 "$DEST/codex" --version
