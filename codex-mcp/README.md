@@ -117,9 +117,19 @@ de caminhos. O `codex-mcp` faz o mesmo automaticamente:
 Se `<cwd>/.venv/bin` existir, entra no PATH do turno. Desligar tudo isso:
 `CODEX_HOST_SPAWN=""` no env do MCP.
 
-Limite honesto: o filtro é heurístico (olha a linha de comando), não um
-sandbox — quem escreve `python -c "open('/etc/passwd')"` escapa. É o mesmo
-nível de proteção que o DeepSeek tem hoje.
+O filtro (policy/host-spawn-policy.mjs) roda no **lançamento** do codex, no
+ponto do host-spawn. Teste de campo: `podman run --privileged` passou sem
+recusa e sem nada em `denials.jsonl`, porque os comandos internos são
+executados pelo próprio codex — o texto do comando nunca aparece nos argv do
+host-spawn.
+
+Conclusão: **não existe filtro por comando** com esse desenho. O que o
+wrapper ainda garante é só a linha de lançamento (cwd, binário, env). O
+`forbidden_paths` continua valendo como instrução de prompt, e o freio real é
+não rodar dois agentes no mesmo worktree.
+
+Para contenção real de escrita seria preciso um executor separado (um serviço
+que recebe jobs e roda só comandos allowlistados); ver MELHORIAS no fim.
 
 ## Sandbox e efusão
 

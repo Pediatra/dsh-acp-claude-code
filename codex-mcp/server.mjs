@@ -26,12 +26,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const VERSION = "0.1.0";
 const SESSION_PREFIX = randomBytes(2).toString("hex").slice(0, 4);
 let nextSession = 1;
 
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const HOME = homedir();
 const CODEX_HOME = process.env.CODEX_HOME || join(HOME, ".codex");
 const CODEX_BIN =
@@ -101,91 +103,22 @@ function resolveWait(args) {
 }
 
 
-const POLICY_SOURCE = `#!/usr/bin/env node
-// Filtro de caminhos para execução no host via host-spawn (equivalente ao do dsh-acp).
-import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { sep } from "node:path";
-
-const REAL = process.env.CODEX_REAL_HOST_SPAWN || "/usr/bin/host-spawn";
-const POLICY_PATH = process.env.CODEX_POLICY_FILE;
-const args = process.argv.slice(2);
-
-function fail(message) {
-  process.stderr.write("host-spawn policy: " + message + "\\n");
-  process.exit(126);
-}
-
-function realpath(value) {
-  try {
-    return realpathSync(value);
-  } catch {
-    return value;
-  }
-}
-
-const inside = (value, root) => value === root || value.startsWith(root + sep);
-
-let policy = null;
-if (POLICY_PATH && existsSync(POLICY_PATH)) {
-  try {
-    policy = JSON.parse(readFileSync(POLICY_PATH, "utf8"));
-  } catch {
-    fail("cannot read policy");
-  }
-}
-
-if (policy) {
-  const cwd = realpath(policy.cwd || ".");
-  const forbidden = (policy.forbidden_paths || []).map(realpath);
-  const writable = (policy.writable_dirs || []).map(realpath);
-  const joined = args.join(" ");
-
-  for (const path of forbidden) {
-    for (const token of joined.split(/\\s+/)) {
-      const clean = token.replace(/^[\"']|[\"']$/g, "");
-      if (clean === path || clean.startsWith(path + sep)) fail("forbidden path: " + path);
-    }
-  }
-
-  const allowMount = (src) => {
-    const value = realpath(src);
-    if (forbidden.some((root) => inside(value, root))) return false;
-    return inside(value, cwd) || writable.some((root) => inside(value, root));
-  };
-
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    let spec = null;
-    if ((arg === "-v" || arg === "--volume") && index + 1 < args.length) spec = args[index + 1];
-    else if (arg.startsWith("--volume=")) spec = arg.split("=").slice(1).join("=");
-    else if (arg === "--mount" && index + 1 < args.length) {
-      const match = /(?:source|src)=([^,]+)/.exec(args[index + 1]);
-      if (match) spec = match[1];
-    } else if (arg.startsWith("--mount")) {
-      const match = /(?:source|src)=([^,]+)/.exec(arg);
-      if (match) spec = match[1];
-    }
-    if (spec) {
-      const src = spec.split(":")[0];
-      if (!allowMount(src)) fail("mount source outside allowed dirs: " + src);
-    }
-  }
-}
-
-const result = spawnSync(REAL, args, { stdio: "inherit" });
-process.exit(result.status ?? 126);
-`;
-
 function ensurePolicyScript() {
   try {
     mkdirSync(POLICY_DIR, { recursive: true, mode: 0o700 });
+    const source = join(SCRIPT_DIR, "policy", "host-spawn-policy.mjs");
+    if (!existsSync(source)) {
+      log(`policy source missing at ${source}; host-spawn runs without the path filter`);
+      return null;
+    }
+    const wanted = readFileSync(source, "utf8");
     const current = existsSync(POLICY_SCRIPT) ? readFileSync(POLICY_SCRIPT, "utf8") : "";
-    if (current !== POLICY_SOURCE) writeFileSync(POLICY_SCRIPT, POLICY_SOURCE, { mode: 0o700 });
+    if (current !== wanted) writeFileSync(POLICY_SCRIPT, wanted, { mode: 0o700 });
+    return POLICY_SCRIPT;
   } catch (err) {
     log("policy script unavailable:", err.message);
+    return null;
   }
-  return POLICY_SCRIPT;
 }
 
 function writePolicy(session) {
@@ -356,12 +289,19 @@ class CodexSession {
       // Projetos com venv: sem isso o python do host não tem numpy/pytest.
       const venvBin = join(this.cwd, ".venv", "bin");
       if (existsSync(venvBin)) env.PATH = `${venvBin}:${env.PATH ?? ""}`;
-      env.CODEX_REAL_HOST_SPAWN = HOST_SPAWN;
-      env.CODEX_POLICY_FILE = writePolicy(this);
       // O shebang não resolve: o container do Claude não tem `node` no PATH.
       const script = ensurePolicyScript();
-      command = process.execPath;
-      commandArgs = [script, "-no-pty", CODEX_BIN, ...args];
+      if (script) {
+        env.CODEX_REAL_HOST_SPAWN = HOST_SPAWN;
+        env.CODEX_POLICY_FILE = writePolicy(this);
+        command = process.execPath;
+        commandArgs = [script, "-no-pty", CODEX_BIN, ...args];
+      } else {
+        // Sem o filtro, ainda executa no host — mas o payload deixa isso explícito.
+        this.policyMissing = true;
+        command = HOST_SPAWN;
+        commandArgs = ["-no-pty", CODEX_BIN, ...args];
+      }
     }
 
     this.proc = spawn(command, commandArgs, { cwd: this.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
@@ -612,6 +552,7 @@ class CodexSession {
       usage: this.usage,
       error: this.error,
       code_mode_host: existsSync(CODE_MODE_HOST),
+      ...(this.policyMissing ? { policy_warning: "path filter unavailable: commands run on the host without the forbidden-path check" } : {}),
       state_file: this.threadId ? statePath(this.threadId) : null,
       resume_command: this.threadId ? `codex exec resume ${this.threadId}` : null,
     };
