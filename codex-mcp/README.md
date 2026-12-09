@@ -57,6 +57,8 @@ No Desktop: sessão nova ou `/mcp reconnect codex`.
 | `codex_list()` | sessões vivas neste processo |
 | `codex_threads(limit?)` | threads persistidos em `~/.codex/sessions` |
 
+Além das tools, o binário `bin/codex-wait` espera **fora do turno** (ver abaixo).
+
 ## Arquitetura (diferente do agy)
 
 `codex exec` é **um processo por turno**. Então "sessão viva" aqui é o
@@ -69,6 +71,27 @@ No Desktop: sessão nova ou `/mcp reconnect codex`.
 - O bridge espera o processo morrer antes de liberar o status — o Codex segura
   um lock do thread-store enquanto está vivo, e soltar cedo faz o próximo turno
   falhar com `already has an active writer`.
+
+## Espera fora do turno (`codex-wait`)
+
+Igual ao `dsh-wait`/`agy-wait`: bloqueia num processo separado, sem segurar o
+turno do Claude, observando os arquivos de estado (fs.watch, sem polling).
+
+```bash
+codex-wait <thread_id> [mais ids] [--timeout S] [--max-output N]
+```
+
+- Sai quando todos os ids estão `idle`/`closed` (ou quando o timeout estoura,
+  com exit 2).
+- Imprime JSON com `output` de cada thread; usa `CODEX_STATE_DIR` se você mudou
+  o diretório de estado.
+- Rode com Bash `run_in_background`: o Claude Code avisa quando terminar e o
+  chat fica livre enquanto isso.
+
+```bash
+# no Claude Code, fora do turno:
+codex-wait 01a25891-aa33-7442-8b98-4db3e08079be --timeout 3600
+```
 
 ## Sandbox e efusão
 
