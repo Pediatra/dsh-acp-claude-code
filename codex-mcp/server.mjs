@@ -48,7 +48,12 @@ const MAX_PARALLEL = 12;
 const RESULT_MAX_CHARS = 20_000;
 
 const SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
-const DEFAULT_SANDBOX = "read-only";
+// Default: sem sandbox, porque o caso de uso principal é executar o produto
+// (podman/docker precisam escrever em /run/user/<uid>/libpod). Para voltar ao
+// confinado sem mexer em código, exporte CODEX_DEFAULT_SANDBOX=read-only.
+const DEFAULT_SANDBOX = SANDBOXES.has(process.env.CODEX_DEFAULT_SANDBOX)
+  ? process.env.CODEX_DEFAULT_SANDBOX
+  : "danger-full-access";
 const EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 
 const sessions = new Map();
