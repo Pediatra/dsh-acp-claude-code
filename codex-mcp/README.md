@@ -99,9 +99,8 @@ codex-wait 01a25891-aa33-7442-8b98-4db3e08079be --timeout 3600
 
 ## Sandbox e efusão
 
-- `sandbox: "danger-full-access"` (default), `"workspace-write"` ou
-  `"read-only"`. Para voltar o default ao confinado sem editar código, defina
-  `CODEX_DEFAULT_SANDBOX=read-only` no env do servidor MCP. Vai por `-c sandbox_mode="…"`, então vale também no
+- `sandbox: "read-only"` (default), `"workspace-write"` ou
+  `"danger-full-access"`. Vai por `-c sandbox_mode="…"`, então vale também no
   `resume` (que não aceita `--sandbox`).
 - **`danger-full-access` desliga o sandbox**: escrita e rede sem restrição, e
   é o único modo em que `podman`/`docker` funcionam (o rootless precisa escrever
