@@ -14,6 +14,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   appendFileSync,
+  realpathSync,
   existsSync,
   mkdirSync,
   openSync,
@@ -46,7 +47,18 @@ function defaultCodexBin() {
   return "codex";
 }
 const CODEX_BIN = process.env.CODEX_BIN || defaultCodexBin();
-const CODE_MODE_HOST = join(dirname(CODEX_BIN), "codex-code-mode-host");
+// O binário oficial costuma ser um symlink (~/.local/bin/codex →
+// ~/.codex/packages/.../bin/codex). O code-mode host mora ao lado do binário
+// REAL, não do symlink.
+function codeModeHostPath() {
+  const candidates = [];
+  try {
+    candidates.push(join(dirname(realpathSync(CODEX_BIN)), "codex-code-mode-host"));
+  } catch {}
+  candidates.push(join(dirname(CODEX_BIN), "codex-code-mode-host"));
+  candidates.push(join(HOME, ".local", "share", "codex-mcp", "bin", "codex-code-mode-host"));
+  return candidates.find((candidate) => existsSync(candidate)) ?? candidates[0];
+}
 const STATE_DIR = join(HOME, ".local", "state", "codex-mcp");
 const SESSIONS_DIR = join(STATE_DIR, "sessions");
 const ALIAS_INDEX = join(STATE_DIR, "aliases.jsonl");
@@ -584,7 +596,7 @@ class CodexSession {
       output_chars: this.output.length,
       usage: this.usage,
       error: this.error,
-      code_mode_host: existsSync(CODE_MODE_HOST),
+      code_mode_host: Boolean(codeModeHostPath()) && existsSync(codeModeHostPath()),
       ...(this.policyMissing ? { policy_warning: "path filter unavailable: commands run on the host without the forbidden-path check" } : {}),
       state_file: this.threadId ? statePath(this.threadId) : null,
       resume_command: this.threadId ? `codex exec resume ${this.threadId}` : null,
@@ -769,9 +781,9 @@ async function toolStart(args, progressToken) {
   const wait = resolveWait(args);
   if (wait > 0) await waitAndVerify(session, args, wait, progressToken, "codex_start");
   const payload = finishPayload(session);
-  if (!existsSync(CODE_MODE_HOST)) {
+  if (!existsSync(codeModeHostPath())) {
     payload.warning =
-      `codex-code-mode-host not found at ${CODE_MODE_HOST}: the agent can chat but cannot run tools. ` +
+      `codex-code-mode-host not found next to ${CODEX_BIN}: the agent can chat but cannot run tools. ` +
       "Run bin/install-codex.sh to copy it from the Codex app.";
   }
   return payload;
@@ -1357,8 +1369,8 @@ function main() {
   ensureDirs();
   if (!existsSync(CODEX_BIN)) {
     log(`codex binary not found at ${CODEX_BIN}; run bin/install-codex.sh`);
-  } else if (!existsSync(CODE_MODE_HOST)) {
-    log(`codex-code-mode-host not found at ${CODE_MODE_HOST}; tool execution will fail closed`);
+  } else if (!existsSync(codeModeHostPath())) {
+    log(`codex-code-mode-host not found next to ${CODEX_BIN}; tool execution will fail closed`);
   }
   process.stdin.setEncoding("utf8");
   let buffer = "";
