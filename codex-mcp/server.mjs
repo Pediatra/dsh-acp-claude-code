@@ -272,14 +272,22 @@ class CodexSession {
     if (this.effort) args.push("-c", `model_reasoning_effort="${this.effort}"`);
     if (this.sandbox === "workspace-write") {
       const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
-      const roots = [
-        ...(this.profile?.writable_dirs ?? []),
-        `/run/user/${uid}`,
-        join(HOME, ".local", "share", "containers"),
-      ];
-      args.push("-c", `sandbox_workspace_write.writable_roots=${JSON.stringify([...new Set(roots)])}`);
+      // O bwrap do Codex falha ANTES de rodar qualquer comando se um dos roots
+      // não existir ("não encontra o destino de montagem"). Só passamos os que
+      // existem e registramos os descartados no payload.
+      const wanted = [...(this.profile?.writable_dirs ?? []), `/run/user/${uid}`, join(HOME, ".local", "share", "containers")];
+      const existing = [];
+      const skipped = [];
+      for (const root of [...new Set(wanted)]) {
+        if (existsSync(root)) existing.push(root);
+        else skipped.push(root);
+      }
+      this.writableRootsSkipped = skipped;
+      args.push("-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(existing)}`);
       // O podman remoto fala por socket unix; sem rede liberada o Codex bloqueia.
       args.push("-c", 'sandbox_workspace_write.network_access=true');
+    } else {
+      this.writableRootsSkipped = [];
     }
     args.push("-");
     return args;
@@ -597,6 +605,7 @@ class CodexSession {
       usage: this.usage,
       error: this.error,
       code_mode_host: Boolean(codeModeHostPath()) && existsSync(codeModeHostPath()),
+      ...(this.writableRootsSkipped?.length ? { writable_roots_skipped: this.writableRootsSkipped } : {}),
       ...(this.policyMissing ? { policy_warning: "path filter unavailable: commands run on the host without the forbidden-path check" } : {}),
       state_file: this.threadId ? statePath(this.threadId) : null,
       resume_command: this.threadId ? `codex exec resume ${this.threadId}` : null,
