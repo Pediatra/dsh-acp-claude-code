@@ -67,10 +67,41 @@ function readOutput(id) {
   }
 }
 
+const startedAt = Date.now();
+const MISSING_GRACE_MS = 15_000;
+
+function isAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function snapshot() {
   return ids.map((id) => {
     const state = readState(id);
-    if (!state) return { requested_id: id, status: "missing" };
+    if (!state) {
+      const waited = Date.now() - startedAt;
+      if (waited > MISSING_GRACE_MS) {
+        return {
+          requested_id: id,
+          status: "error",
+          error: "no state file for this id: the bridge never wrote it, or the id is wrong",
+        };
+      }
+      return { requested_id: id, status: "missing" };
+    }
+    if (state.status === "running" && Number.isInteger(state.owner_pid) && isAlive(state.owner_pid) === false) {
+      return {
+        ...state,
+        requested_id: id,
+        status: "error",
+        error: `the bridge process ${state.owner_pid} that owned this turn is gone`,
+      };
+    }
     return { requested_id: id, ...state };
   });
 }
@@ -105,6 +136,9 @@ function schedule() {
 }
 
 check();
+// Sem evento de arquivo, o estado "missing" viraria espera infinita; reavalia
+// depois da carência para poder falhar.
+setTimeout(check, MISSING_GRACE_MS + 500).unref?.();
 
 const watcher = watch(sessionsDir, { persistent: true }, () => schedule());
 watcher.on("error", (err) => {

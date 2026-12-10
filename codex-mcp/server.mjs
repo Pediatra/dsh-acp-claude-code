@@ -604,6 +604,7 @@ class CodexSession {
       output_chars: this.output.length,
       usage: this.usage,
       error: this.error,
+      owner_pid: process.pid,
       code_mode_host: Boolean(codeModeHostPath()) && existsSync(codeModeHostPath()),
       ...(this.writableRootsSkipped?.length ? { writable_roots_skipped: this.writableRootsSkipped } : {}),
       ...(this.policyMissing ? { policy_warning: "path filter unavailable: commands run on the host without the forbidden-path check" } : {}),
