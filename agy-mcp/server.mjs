@@ -70,6 +70,39 @@ const STATE_SESSIONS_DIR = path.join(STATE_DIR, "sessions");
  */
 const ALIAS_INDEX = path.join(STATE_DIR, "aliases.jsonl");
 
+/* ------------------------------------------------------------------ */
+/* start_revisor: conversa fixa do agy, com auto-compactação          */
+/* ------------------------------------------------------------------ */
+
+// O revisor é UMA conversa que já existe: modelo e effort são os que a
+// conversa usa, e o chamador não pode trocá-los (o schema nem os expõe).
+// Quando o uso acumulado reportado pelo agy passa do teto, a ponte compacta a
+// conversa — o próprio CLI guarda um backup pré-compactação.
+const REVISOR_CONVERSATION = process.env.AGY_REVISOR_CONVERSATION || "1f757cbf-edbf-4691-afe2-db3991f41d90";
+const REVISOR_CONTEXT_LIMIT = Math.max(1_000, Number(process.env.AGY_REVISOR_CONTEXT_LIMIT || 400_000) || 400_000);
+const REVISOR_STATE_DIR = path.join(STATE_DIR, "revisor");
+
+function revisorStatePath(conversationId) {
+  return path.join(REVISOR_STATE_DIR, `${safeStateId(conversationId)}.json`);
+}
+
+function readRevisorState(conversationId) {
+  try {
+    return JSON.parse(readFileSync(revisorStatePath(conversationId), "utf8"));
+  } catch {
+    return { context_tokens: 0, compactions: 0, last_compaction: null };
+  }
+}
+
+function writeRevisorState(conversationId, state) {
+  try {
+    mkdirSync(REVISOR_STATE_DIR, { recursive: true, mode: 0o700 });
+    writeFileSync(revisorStatePath(conversationId), JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
+  } catch (err) {
+    log("revisor state write failed:", err.message);
+  }
+}
+
 const safeStateId = (id) => {
   if (!/^[A-Za-z0-9._-]+$/.test(String(id))) throw new Error(`invalid session id for state: ${id}`);
   return String(id);
@@ -307,14 +340,16 @@ function buildSpawn({ mode, model, effort, cwd, conversationId, profile }) {
     "--print=",
     "--input-format", "stream-json",
     "--output-format", "stream-json",
-    "--model", model,
     "--mode", "accept-edits",
   ];
+  // start_revisor passa model=null de propósito: sem --model/--effort, quem
+  // manda no modelo é a própria conversa fixa.
+  if (model) agyArgs.push("--model", model);
   // Claude models here refuse --effort ("--effort is not supported for model
   // ..."), and the CLI reports that before checking the model name, which made
   // a missing model look like an effort bug. Only ask for effort where it is
   // accepted.
-  if (modelTakesEffort(model)) agyArgs.push("--effort", effort);
+  if (model && modelTakesEffort(model)) agyArgs.push("--effort", effort);
   if (conversationId) agyArgs.push("--conversation", conversationId);
   if (mode === "workspace-write") agyArgs.push("--dangerously-skip-permissions");
 
@@ -369,7 +404,7 @@ const SESSION_PREFIX = (process.env.AGY_SESSION_PREFIX || Math.random().toString
   .slice(0, 6) || "x";
 
 class AgySession {
-  constructor({ mode, modeRequested, cwd, model, modelRequested = null, modelNote = null, effort, effortSource = "default", conversationId = null, profile = null, router = null }) {
+  constructor({ mode, modeRequested, cwd, model, modelRequested = null, modelNote = null, effort, effortSource = "default", conversationId = null, profile = null, router = null, revisor = false }) {
     this.id = `g${SESSION_PREFIX}-${nextSession++}`;
     this.mode = mode;
     this.modeRequested = modeRequested || mode;
@@ -381,6 +416,12 @@ class AgySession {
     this.effort = effort;
     this.effortSource = effortSource;
     this.profile = profile;
+    this.revisor = Boolean(revisor);
+    this.contextLimit = REVISOR_CONTEXT_LIMIT;
+    this.contextTokens = this.revisor ? Number(readRevisorState(conversationId).context_tokens || 0) : 0;
+    this.compactions = this.revisor ? Number(readRevisorState(conversationId).compactions || 0) : 0;
+    this.lastCompaction = this.revisor ? readRevisorState(conversationId).last_compaction ?? null : null;
+    this.compacting = false;
     this.status = "starting";
     this.conversationId = conversationId;
     this.permissionMode = null;
@@ -590,7 +631,75 @@ class AgySession {
       this.writeOutput();
       this.writeState();
       this.finishTurn();
+      if (this.revisor) this.maybeCompactRevisor();
     }
+  }
+
+  /**
+   * start_revisor: quando o uso acumulado da conversa passa do teto, compacta
+   * a conversa com `agy conversations compact <id> --yes`. O CLI exige a
+   * conversa ociosa, então fechamos o processo do agy antes.
+   */
+  maybeCompactRevisor() {
+    if (!this.revisor || this.compacting || !this.conversationId) return;
+    const total = Number(this.usage?.total_tokens || 0);
+    const previous = Number(readRevisorState(this.conversationId).context_tokens || 0);
+    const current = Math.max(total, previous);
+    this.contextTokens = current;
+    const persisted = readRevisorState(this.conversationId);
+    persisted.context_tokens = current;
+    writeRevisorState(this.conversationId, persisted);
+    if (current < this.contextLimit) return;
+
+    // Evita duas compactações simultâneas: o compact do CLI roda em outro
+    // processo e pode levar minutos numa conversa grande.
+    const lockAt = persisted.compacting_started_at ? Date.parse(persisted.compacting_started_at) : 0;
+    if (persisted.compacting_started_at && Date.now() - lockAt < 10 * 60_000) {
+      this.compacting = true;
+      this.compactionsNote = "compaction already running";
+      return;
+    }
+    persisted.compacting_started_at = new Date().toISOString();
+    writeRevisorState(this.conversationId, persisted);
+
+    this.compacting = true;
+    const before = current;
+    const conversationId = this.conversationId;
+    log(`revisor: contexto ${before} >= ${this.contextLimit}; compactando ${conversationId}`);
+    try { this.close(); } catch {}
+    // Flags ANTES dos ids: `compact <id> --yes` faz o CLI ler "--yes" como id.
+    const child = spawn(AGY, ["conversations", "compact", "--yes", conversationId], {
+      env: { ...process.env, NO_COLOR: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-4000); });
+    child.on("error", (err) => {
+      this.compacting = false;
+      this.compactionsNote = `compact spawn failed: ${err.message}`;
+      log("revisor compact spawn failed:", err.message);
+    });
+    child.on("exit", (code) => {
+      this.compacting = false;
+      const ok = code === 0;
+      if (ok) this.compactions += 1;
+      this.contextTokens = ok ? 0 : before;
+      this.lastCompaction = {
+        ok,
+        exit_code: code,
+        context_before: before,
+        at: new Date().toISOString(),
+        error: ok ? null : stderr.trim().slice(0, 1000) || `exit ${code}`,
+      };
+      const state = readRevisorState(conversationId);
+      state.context_tokens = this.contextTokens;
+      state.compactions = this.compactions;
+      state.last_compaction = this.lastCompaction;
+      delete state.compacting_started_at;
+      writeRevisorState(conversationId, state);
+      log(`revisor: compact ${ok ? "ok" : "falhou"} (exit ${code})`);
+    });
   }
 
   /** Switch an auto-routed session to the fallback model and replay the turn. */
@@ -845,6 +954,12 @@ class AgySession {
       error: this.error,
       empty_retry_used: this.emptyRetryUsed,
       retry_note: this.retryNote,
+      revisor: this.revisor || undefined,
+      context_tokens: this.revisor ? this.contextTokens : undefined,
+      context_limit: this.revisor ? this.contextLimit : undefined,
+      compactions: this.revisor ? this.compactions : undefined,
+      compacting: this.revisor ? this.compacting : undefined,
+      last_compaction: this.revisor ? this.lastCompaction : undefined,
       wait_command: this.conversationId ? `agy-wait ${this.conversationId}` : null,
       state_file: this.conversationId ? statePath(this.conversationId) : null,
     };
@@ -989,7 +1104,7 @@ function sendProgress(progressToken, session, label) {
   });
 }
 
-async function createSession(args, { conversationId = null } = {}) {
+async function createSession(args, { conversationId = null, revisor = false } = {}) {
   const modeRequested = normalizeMode(args.mode);
   let mode = modeRequested;
   if (mode === "workspace-write" && !ALLOW_WRITE) {
@@ -997,6 +1112,34 @@ async function createSession(args, { conversationId = null } = {}) {
     log("workspace-write requested but AGY_ALLOW_WRITE=0; downgrading to read-only");
   }
   const cwd = resolveCwd(args.cwd);
+  if (revisor) {
+    // Conversa fixa: sem --model/--effort, sem roteamento automático.
+    const profile = normalizeProfile(args.profile, cwd);
+    const session = new AgySession({
+      mode,
+      modeRequested,
+      cwd,
+      model: null,
+      modelRequested: null,
+      modelNote: "fixo da conversa: start_revisor não aceita model/effort",
+      effort: null,
+      effortSource: "fixed",
+      conversationId: conversationId || REVISOR_CONVERSATION,
+      profile,
+      revisor: true,
+    });
+    sessions.set(session.id, session);
+    try {
+      session.spawnProcess();
+      await new Promise((r) => setTimeout(r, 800));
+      session.startTurn(applyProfilePrompt(String(args.prompt), profile));
+      return session;
+    } catch (err) {
+      sessions.delete(session.id);
+      session.close();
+      throw err;
+    }
+  }
   const requestedModel = normalizeModel(args.model);
   const autoRoute = requestedModel === AUTO_MODEL;
   let model = autoRoute ? PRIMARY_MODEL : requestedModel;
@@ -1134,6 +1277,26 @@ async function toolStart(args, progressToken) {
   }
   const payload = session.status !== "running" ? session.resultPayload() : session.statusPayload();
   if (verification) payload.verification = verification;
+  return payload;
+}
+
+/**
+ * start_revisor: UMA conversa fixa (REVISOR_CONVERSATION). Diferente de
+ * agy_start, não aceita model/effort — eles são os da conversa. Quando o uso
+ * acumulado passa de REVISOR_CONTEXT_LIMIT, a ponte compacta a conversa.
+ */
+async function toolStartRevisor(args, progressToken) {
+  if (args.model !== undefined || args.effort !== undefined) {
+    throw new Error(
+      "start_revisor: model e effort são fixos nesta conversa e não podem ser alterados; " +
+      "remova os campos do chamado (use agy_start para um agente novo).",
+    );
+  }
+  if (!args.prompt || !String(args.prompt).trim()) throw new Error("prompt is required");
+  const session = await createSession(args, { conversationId: REVISOR_CONVERSATION, revisor: true });
+  const wait = clampWait(args.wait_seconds, args.wait ? DEFAULT_WAIT_SECONDS : 0, MAX_WAIT_SECONDS);
+  if (wait > 0) await session.waitForTurn(wait, (s) => sendProgress(progressToken, s, "start_revisor"));
+  const payload = session.status !== "running" ? session.resultPayload() : session.statusPayload();
   return payload;
 }
 
@@ -1625,6 +1788,26 @@ const TOOLS = [
     },
   },
   {
+    name: "start_revisor",
+    description:
+      "Conversa FIXA de revisão (agy --conversation 1f757cbf-...). Modelo e effort vêm da conversa e " +
+      "NÃO podem ser alterados: o schema não os expõe. Ao passar do teto de contexto " +
+      `(${REVISOR_CONTEXT_LIMIT} tokens acumulados) a ponte compacta a conversa automaticamente. ` +
+      "Use para revisar trabalho sem criar agente novo.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "Tarefa de revisão. A conversa já tem o histórico do revisor." },
+        cwd: { type: "string", description: "Diretório de trabalho (default: workspace root)." },
+        mode: { type: "string", enum: ["read-only", "workspace-write"], description: "workspace-write (default) ou read-only" },
+        profile: PROFILE_SCHEMA,
+        wait: { type: "boolean", description: "false (default) = retorna já; true = espera até 10 min." },
+        wait_seconds: { type: "number", description: "0-3600; espera explícita." },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
     name: "agy_resume",
     description:
       "Resume a persisted agy conversation by its durable conversation_id (the UUID returned in conversation_id, " +
@@ -1810,6 +1993,7 @@ async function callTool(name, args, progressToken) {
   switch (name) {
     case "agy_start": return textResult(await toolStart(args, progressToken));
     case "agy_start_many": return textResult(await toolStartMany(args));
+    case "start_revisor": return textResult(await toolStartRevisor(args, progressToken));
     case "agy_resume": return textResult(await toolResume(args, progressToken));
     case "agy_send": return textResult(await toolSend(args, progressToken));
     case "agy_wait": return textResult(await toolWait(args, progressToken));

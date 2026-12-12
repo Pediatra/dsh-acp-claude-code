@@ -29,12 +29,33 @@ claude mcp get agy-gemini   # Connected
 No Desktop, reinicie o app ou abra uma sessão nova; em sessão aberta:
 `/mcp reconnect agy-gemini`.
 
+## start_revisor (conversa fixa com auto-compactação)
+
+`start_revisor` é um atalho para UMA conversa que já existe — a do revisor:
+
+- conversa: `1f757cbf-edbf-4691-afe2-db3991f41d90` (define `AGY_REVISOR_CONVERSATION`);
+- **modelo e effort não são expostos**: o schema não tem esses campos e, se o
+  chamador mandar `model`/`effort`, a ponte recusa com erro em vez de ignorar;
+  sem `--model`/`--effort`, quem manda é a conversa;
+- teto de contexto: `AGY_REVISOR_CONTEXT_LIMIT` (default **400000**). O agy
+  reporta `usage.total_tokens` acumulado da conversa; quando passa do teto, a
+  ponte fecha o processo e roda `agy conversations compact --yes <id>`, que
+  deixa um backup em `~/.gemini/antigravity-cli/conversations_precompact/`.
+  O estado fica em `~/.local/state/agy-mcp/revisor/<id>.json`
+  (`context_tokens`, `compactions`, `last_compaction`) e a compactação não
+  roda duas vezes ao mesmo tempo (lock de 10 min);
+- o payload traz `revisor`, `context_tokens`, `context_limit`, `compactions`
+  e `last_compaction`; como a compactação roda em outro processo, o resultado
+  dela aparece no estado e no chamado seguinte;
+- use `agy_start`/`agy_resume` para qualquer outra conversa.
+
 ## Tools
 
 | Tool | O que faz |
 |---|---|
 | `agy_start(prompt, cwd?, mode?, model?, effort?, profile?, verify_command?, wait?, wait_seconds?)` | abre **uma** sessão e volta rápido com `session_id` |
 | `agy_start_many(tasks[])` | abre **N sessões em paralelo** numa chamada (máx. 12), cada task pode ter `profile` |
+| `start_revisor(prompt, cwd?, mode?, profile?, wait?, wait_seconds?)` | **conversa fixa de revisão** (`agy --conversation 1f757cbf-…`); não aceita `model`/`effort` (vêm da conversa) e compacta sozinha ao passar de 400k tokens acumulados |
 | `agy_resume(conversation_id, prompt, ...)` | reata a uma conversa persistida por UUID após restart/crash |
 | `agy_send(session_id, message, model?, effort?, wait?, wait_seconds?)` | follow-up; respawna se fechada por TTL; com `model`/`effort` numa sessão **idle** respawna via `--conversation` (mesmo histórico, flags novas) e devolve `model_change` |
 | `agy_wait(session_id, wait_seconds?)` | bloqueia até o turno terminar (default 10 min, máx. 1h) |
