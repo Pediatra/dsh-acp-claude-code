@@ -78,6 +78,12 @@ const ALIAS_INDEX = path.join(STATE_DIR, "aliases.jsonl");
 // conversa usa, e o chamador não pode trocá-los (o schema nem os expõe).
 // Quando o uso acumulado reportado pelo agy passa do teto, a ponte compacta a
 // conversa — o próprio CLI guarda um backup pré-compactação.
+// No modo read-only o CLI nega TODO comando sem --dangerously-skip-permissions,
+// e o retry "sem comandos" volta vazio. Quem barra escrita é o bwrap (workspace
+// ro-bind); comandos de leitura (ls, git show, python de contagem) passam.
+// AGY_READONLY_COMMANDS=0 volta ao comportamento antigo.
+const ALLOW_READONLY_COMMANDS = process.env.AGY_READONLY_COMMANDS !== "0";
+
 const REVISOR_CONVERSATION = process.env.AGY_REVISOR_CONVERSATION || "1f757cbf-edbf-4691-afe2-db3991f41d90";
 const REVISOR_CONTEXT_LIMIT = Math.max(1_000, Number(process.env.AGY_REVISOR_CONTEXT_LIMIT || 400_000) || 400_000);
 const REVISOR_STATE_DIR = path.join(STATE_DIR, "revisor");
@@ -351,7 +357,9 @@ function buildSpawn({ mode, model, effort, cwd, conversationId, profile }) {
   // accepted.
   if (model && modelTakesEffort(model)) agyArgs.push("--effort", effort);
   if (conversationId) agyArgs.push("--conversation", conversationId);
-  if (mode === "workspace-write") agyArgs.push("--dangerously-skip-permissions");
+  if (mode === "workspace-write" || (mode === "read-only" && ALLOW_READONLY_COMMANDS)) {
+    agyArgs.push("--dangerously-skip-permissions");
+  }
 
   if (!existsSync(BWRAP)) {
     if (mode === "read-only") {
@@ -599,8 +607,12 @@ class AgySession {
 
       if (r.status === "SUCCESS" && !String(text).trim()) {
         this.status = "error";
+        const deniedLabel = denied
+          .map((d) => (typeof d === "string" ? d : [d?.display_name, d?.action, d?.command].filter(Boolean).join(": ")))
+          .filter(Boolean)
+          .join("; ");
         this.error = denied.length > 0
-          ? `agy returned SUCCESS with empty text after denied action(s): ${denied.join(", ")}`
+          ? `agy returned SUCCESS with empty text after denied action(s): ${deniedLabel || "desconhecida"}`
           : "agy returned SUCCESS with empty text";
         if (!this.emptyRetryUsed && denied.length > 0) {
           this.emptyRetryUsed = true;
@@ -963,6 +975,9 @@ class AgySession {
       wait_command: this.conversationId ? `agy-wait ${this.conversationId}` : null,
       state_file: this.conversationId ? statePath(this.conversationId) : null,
     };
+    if (this.mode === "read-only" && ALLOW_READONLY_COMMANDS) {
+      p.commands_note = "read-only: comandos liberados (leitura), escrita barrada pelo bwrap";
+    }
     if (this.modeRequested !== this.mode) {
       p.mode_requested = this.modeRequested;
       p.mode_note = "AGY_ALLOW_WRITE=0: write access is disabled by the orchestrator; ran read-only";
