@@ -44,8 +44,9 @@ O agy não permite fork real (o histórico vive no backend: copiar o `.db` dá
   id se o processo tiver sido fechado);
 - `key` default: `DSH_SESSION_ID`, senão o pid da ponte — dois Claudes nunca
   dividem a mesma conversa;
-- modelo do fork: `AGY_REVISOR_MODEL` (vazio = default do CLI); a conversa base
-  mantém o dela;
+- modelo do revisor: **`gemini-4-neon-high` por padrão** (effort `high`), em
+  conversas novas **e retomadas**; `AGY_REVISOR_MODEL` sobrescreve, e
+  `AGY_REVISOR_MODEL=""` volta ao default do CLI; a conversa base mantém o dela;
 - compactação em 400k é por conversa (`~/.local/state/agy-mcp/revisor/<id>.json`).
 
 - conversa: `1f757cbf-edbf-4691-afe2-db3991f41d90` (define `AGY_REVISOR_CONVERSATION`);

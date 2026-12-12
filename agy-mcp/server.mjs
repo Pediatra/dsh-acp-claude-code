@@ -86,8 +86,9 @@ const ALLOW_READONLY_COMMANDS = process.env.AGY_READONLY_COMMANDS !== "0";
 
 const REVISOR_CONVERSATION = process.env.AGY_REVISOR_CONVERSATION || "1f757cbf-edbf-4691-afe2-db3991f41d90";
 const REVISOR_CONTEXT_LIMIT = Math.max(1_000, Number(process.env.AGY_REVISOR_CONTEXT_LIMIT || 400_000) || 400_000);
-// Modelo dos FORKS novos (a conversa base mantém o dela). Vazio = default do CLI.
-const REVISOR_MODEL = process.env.AGY_REVISOR_MODEL || null;
+// Modelo do revisor: neon-high em TODAS as conversas do send_revisor (novas e
+// retomadas). AGY_REVISOR_MODEL="" volta a usar o default do CLI.
+const REVISOR_MODEL = process.env.AGY_REVISOR_MODEL === "" ? null : (process.env.AGY_REVISOR_MODEL || "gemini-4-neon-high");
 const REVISOR_STATE_DIR = path.join(STATE_DIR, "revisor");
 const REVISOR_HANDOFF = path.join(REVISOR_STATE_DIR, "handoff.md");
 const REVISOR_FORKS = path.join(REVISOR_STATE_DIR, "forks.json");
@@ -120,6 +121,10 @@ function writeRevisorForks(forks) {
     log("revisor forks write failed:", err.message);
   }
 }
+
+// Uma key só pode ter UM fork sendo criado por vez: duas chamadas concorrentes
+// com a mesma key esperam a primeira em vez de criar conversas duplicadas.
+const revisorPending = new Map();
 
 function revisorHandoff() {
   try {
@@ -1426,6 +1431,7 @@ async function toolSendRevisor(args, progressToken) {
       {
         session_id: live ? live.id : fork.conversation_id,
         message: String(args.prompt),
+        revisor_hint: true,
         cwd: args.cwd,
         mode: args.mode,
         profile: args.profile,
@@ -1441,24 +1447,59 @@ async function toolSendRevisor(args, progressToken) {
   }
 
   // Primeiro uso desta key: conversa nova, semeada com o handoff.
+  if (revisorPending.has(key)) {
+    // Outra chamada da mesma key já está criando o fork: usa o dela.
+    const pendingConv = await revisorPending.get(key);
+    if (pendingConv) {
+      const payload = await toolSend(
+        {
+          session_id: pendingConv,
+          message: String(args.prompt),
+          cwd: args.cwd,
+          mode: args.mode,
+          profile: args.profile,
+          wait: args.wait,
+          wait_seconds: args.wait_seconds,
+        },
+        progressToken,
+      );
+      payload.revisor_key = key;
+      payload.revisor_conversation = pendingConv;
+      payload.revisor_forked = false;
+      return payload;
+    }
+  }
   const handoff = revisorHandoff();
   const seeded = handoff ? `${handoff}\n\n---\n\n${String(args.prompt)}` : String(args.prompt);
-  const session = await createSession(
-    { ...args, prompt: seeded },
-    { revisor: true, newConversation: true },
-  );
+  const creation = (async () => {
+    const session = await createSession(
+      { ...args, prompt: seeded },
+      { revisor: true, newConversation: true },
+    );
+    // Registra ANTES de esperar o turno: se o turno demora (ou falha), a key
+    // já aponta para o fork e a próxima chamada continua a mesma conversa.
+    const conversationId = await waitForConversation(session);
+    if (conversationId) {
+      forks[key] = {
+        conversation_id: conversationId,
+        base: REVISOR_CONVERSATION,
+        created_at: new Date().toISOString(),
+      };
+      writeRevisorForks(forks);
+    }
+    return { session, conversationId };
+  })();
+  revisorPending.set(key, creation.then((r) => r.conversationId).catch(() => null));
+  let created;
+  try {
+    created = await creation;
+  } finally {
+    revisorPending.delete(key);
+  }
+  const { session, conversationId } = created;
   const wait = clampWait(args.wait_seconds, args.wait ? DEFAULT_WAIT_SECONDS : 0, MAX_WAIT_SECONDS);
   if (wait > 0) await session.waitForTurn(wait, (s) => sendProgress(progressToken, s, "send_revisor"));
   const payload = session.status !== "running" ? session.resultPayload() : session.statusPayload();
-  const conversationId = await waitForConversation(session);
-  if (conversationId) {
-    forks[key] = {
-      conversation_id: conversationId,
-      base: REVISOR_CONVERSATION,
-      created_at: new Date().toISOString(),
-    };
-    writeRevisorForks(forks);
-  }
   payload.revisor_key = key;
   payload.revisor_conversation = conversationId;
   payload.revisor_forked = true;
@@ -1743,7 +1784,7 @@ async function toolSend(args, progressToken) {
           profile: info.profile || args.profile,
           prompt: String(args.message ?? ""),
         },
-        { conversationId: String(args.session_id).trim(), revisor: revisorTarget },
+        { conversationId: String(args.session_id).trim(), revisor: revisorTarget || args.revisor_hint === true },
       );
     } catch (err) {
       if (acquiredLock) { acquiredLock.release(); acquiredLock = null; }
