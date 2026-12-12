@@ -31,10 +31,22 @@ No Desktop, reinicie o app ou abra uma sessão nova; em sessão aberta:
 
 ## send_revisor (conversa fixa com auto-compactação)
 
-`send_revisor` é um wrapper de **uma linha** sobre `agy_send`: ele só resolve o
-alvo (sessão viva do revisor ou `REVISOR_CONVERSATION`) e repassa prompt/cwd/
-mode/wait. Todo o resto — criar sessão, reatar por `--conversation`, guardar
-estado, compactar — é o caminho normal do `agy_send`.
+`send_revisor` dá a cada **chamador** (`key`) a sua própria conversa de revisor.
+O agy não permite fork real (o histórico vive no backend: copiar o `.db` dá
+`trajectory not found`), então o fork é **semeado pelo handoff**:
+
+- `~/.local/state/agy-mcp/revisor/handoff.md` — briefing gerado uma vez a partir
+  da conversa base (`1f757cbf-…`), com o estado do projeto, convenções,
+  armadilhas e critérios de revisão;
+- `~/.local/state/agy-mcp/revisor/forks.json` — `key → conversation_id`;
+- primeira chamada com uma `key`: cria conversa nova com o handoff na frente e
+  grava o id; chamadas seguintes usam `agy_send` naquela conversa (reatando pelo
+  id se o processo tiver sido fechado);
+- `key` default: `DSH_SESSION_ID`, senão o pid da ponte — dois Claudes nunca
+  dividem a mesma conversa;
+- modelo do fork: `AGY_REVISOR_MODEL` (vazio = default do CLI); a conversa base
+  mantém o dela;
+- compactação em 400k é por conversa (`~/.local/state/agy-mcp/revisor/<id>.json`).
 
 - conversa: `1f757cbf-edbf-4691-afe2-db3991f41d90` (define `AGY_REVISOR_CONVERSATION`);
 - **modelo e effort não são expostos**: o schema não tem esses campos e, se o
@@ -58,7 +70,7 @@ estado, compactar — é o caminho normal do `agy_send`.
 |---|---|
 | `agy_start(prompt, cwd?, mode?, model?, effort?, profile?, verify_command?, wait?, wait_seconds?)` | abre **uma** sessão e volta rápido com `session_id` |
 | `agy_start_many(tasks[])` | abre **N sessões em paralelo** numa chamada (máx. 12), cada task pode ter `profile` |
-| `send_revisor(prompt, cwd?, mode?, profile?, wait?, wait_seconds?)` | **wrapper de `agy_send`** para a conversa fixa de revisão (`agy --conversation 1f757cbf-…`); não aceita `model`/`effort` e compacta sozinha ao passar de 400k tokens acumulados |
+| `send_revisor(prompt, key?, cwd?, mode?, profile?, wait?, wait_seconds?)` | revisor **com conversa própria por chamador**: a primeira chamada com uma `key` cria uma conversa nova semeada com `handoff.md`; as seguintes continuam a mesma via `agy_send`. Não aceita `model`/`effort`; compacta ao passar de 400k tokens |
 | `agy_resume(conversation_id, prompt, ...)` | reata a uma conversa persistida por UUID após restart/crash |
 | `agy_send(session_id, message, model?, effort?, wait?, wait_seconds?)` | follow-up; respawna se fechada por TTL; com `model`/`effort` numa sessão **idle** respawna via `--conversation` (mesmo histórico, flags novas) e devolve `model_change` |
 | `agy_wait(session_id, wait_seconds?)` | bloqueia até o turno terminar (default 10 min, máx. 1h) |

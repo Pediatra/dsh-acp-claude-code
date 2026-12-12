@@ -86,7 +86,11 @@ const ALLOW_READONLY_COMMANDS = process.env.AGY_READONLY_COMMANDS !== "0";
 
 const REVISOR_CONVERSATION = process.env.AGY_REVISOR_CONVERSATION || "1f757cbf-edbf-4691-afe2-db3991f41d90";
 const REVISOR_CONTEXT_LIMIT = Math.max(1_000, Number(process.env.AGY_REVISOR_CONTEXT_LIMIT || 400_000) || 400_000);
+// Modelo dos FORKS novos (a conversa base mantém o dela). Vazio = default do CLI.
+const REVISOR_MODEL = process.env.AGY_REVISOR_MODEL || null;
 const REVISOR_STATE_DIR = path.join(STATE_DIR, "revisor");
+const REVISOR_HANDOFF = path.join(REVISOR_STATE_DIR, "handoff.md");
+const REVISOR_FORKS = path.join(REVISOR_STATE_DIR, "forks.json");
 
 function revisorStatePath(conversationId) {
   return path.join(REVISOR_STATE_DIR, `${safeStateId(conversationId)}.json`);
@@ -98,6 +102,46 @@ function readRevisorState(conversationId) {
   } catch {
     return { context_tokens: 0, compactions: 0, last_compaction: null };
   }
+}
+
+function readRevisorForks() {
+  try {
+    return JSON.parse(readFileSync(REVISOR_FORKS, "utf8")) || {};
+  } catch {
+    return {};
+  }
+}
+
+function writeRevisorForks(forks) {
+  try {
+    mkdirSync(REVISOR_STATE_DIR, { recursive: true, mode: 0o700 });
+    writeFileSync(REVISOR_FORKS, JSON.stringify(forks, null, 2) + "\n", { mode: 0o600 });
+  } catch (err) {
+    log("revisor forks write failed:", err.message);
+  }
+}
+
+function revisorHandoff() {
+  try {
+    return readFileSync(REVISOR_HANDOFF, "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+/** Espera o init do agy para saber o conversation_id do fork recém-criado. */
+async function waitForConversation(session, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!session.conversationId && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return session.conversationId || null;
+}
+
+/** Chave do chamador: argumento explícito, sessão do DSH ou o pid da ponte. */
+function revisorKey(args) {
+  const raw = args?.key ?? process.env.DSH_SESSION_ID ?? `pid-${process.pid}`;
+  return String(raw).trim() || `pid-${process.pid}`;
 }
 
 function writeRevisorState(conversationId, state) {
@@ -1177,7 +1221,7 @@ function sendProgress(progressToken, session, label) {
   });
 }
 
-async function createSession(args, { conversationId = null, revisor = false } = {}) {
+async function createSession(args, { conversationId = null, revisor = false, newConversation = false } = {}) {
   const modeRequested = normalizeMode(args.mode);
   let mode = modeRequested;
   if (mode === "workspace-write" && !ALLOW_WRITE) {
@@ -1192,12 +1236,14 @@ async function createSession(args, { conversationId = null, revisor = false } = 
       mode,
       modeRequested,
       cwd,
-      model: null,
+      model: REVISOR_MODEL,
       modelRequested: null,
-      modelNote: "fixo da conversa: start_revisor não aceita model/effort",
-      effort: null,
-      effortSource: "fixed",
-      conversationId: conversationId || REVISOR_CONVERSATION,
+      modelNote: REVISOR_MODEL
+        ? `modelo fixo do fork: ${REVISOR_MODEL}`
+        : "fixo da conversa: send_revisor não aceita model/effort",
+      effort: REVISOR_MODEL ? effortFromModel(REVISOR_MODEL) : null,
+      effortSource: REVISOR_MODEL ? "fixed-model" : "fixed",
+      conversationId: newConversation ? null : (conversationId || REVISOR_CONVERSATION),
       profile,
       revisor: true,
     });
@@ -1354,10 +1400,11 @@ async function toolStart(args, progressToken) {
 }
 
 /**
- * send_revisor: wrapper fino de agy_send para a conversa fixa do revisor.
- * Reusa uma sessão viva do revisor; se não houver, o próprio agy_send reata
- * pelo conversation_id (createSession com revisor=true). Não aceita
- * model/effort: o agy_send já recusa quando o alvo é o revisor.
+ * send_revisor: cada CHAMADOR (key) tem a sua própria conversa de revisor.
+ * A primeira chamada cria uma conversa nova semeada com o handoff da conversa
+ * base (agy não permite fork real: o histórico vive no backend, não no .db);
+ * as seguintes continuam aquela conversa via agy_send. Modelo/effort seguem
+ * fixos e não são aceitos.
  */
 async function toolSendRevisor(args, progressToken) {
   if (args.model !== undefined || args.effort !== undefined) {
@@ -1367,20 +1414,56 @@ async function toolSendRevisor(args, progressToken) {
     );
   }
   if (!args.prompt || !String(args.prompt).trim()) throw new Error("prompt is required");
-  const live = [...sessions.values()].find((s) => s.revisor && !s.closed);
-  // agy_send já trata os dois caminhos (sessão viva ou reatar por conversa).
-  return toolSend(
-    {
-      session_id: live ? live.id : (args.session_id || REVISOR_CONVERSATION),
-      message: String(args.prompt),
-      cwd: args.cwd,
-      mode: args.mode,
-      profile: args.profile,
-      wait: args.wait,
-      wait_seconds: args.wait_seconds,
-    },
-    progressToken,
+  const key = revisorKey(args);
+  const forks = readRevisorForks();
+  const fork = forks[key];
+
+  if (fork?.conversation_id) {
+    const live = [...sessions.values()].find(
+      (s) => s.revisor && !s.closed && s.conversationId === fork.conversation_id,
+    );
+    const payload = await toolSend(
+      {
+        session_id: live ? live.id : fork.conversation_id,
+        message: String(args.prompt),
+        cwd: args.cwd,
+        mode: args.mode,
+        profile: args.profile,
+        wait: args.wait,
+        wait_seconds: args.wait_seconds,
+      },
+      progressToken,
+    );
+    payload.revisor_key = key;
+    payload.revisor_conversation = fork.conversation_id;
+    payload.revisor_forked = false;
+    return payload;
+  }
+
+  // Primeiro uso desta key: conversa nova, semeada com o handoff.
+  const handoff = revisorHandoff();
+  const seeded = handoff ? `${handoff}\n\n---\n\n${String(args.prompt)}` : String(args.prompt);
+  const session = await createSession(
+    { ...args, prompt: seeded },
+    { revisor: true, newConversation: true },
   );
+  const wait = clampWait(args.wait_seconds, args.wait ? DEFAULT_WAIT_SECONDS : 0, MAX_WAIT_SECONDS);
+  if (wait > 0) await session.waitForTurn(wait, (s) => sendProgress(progressToken, s, "send_revisor"));
+  const payload = session.status !== "running" ? session.resultPayload() : session.statusPayload();
+  const conversationId = await waitForConversation(session);
+  if (conversationId) {
+    forks[key] = {
+      conversation_id: conversationId,
+      base: REVISOR_CONVERSATION,
+      created_at: new Date().toISOString(),
+    };
+    writeRevisorForks(forks);
+  }
+  payload.revisor_key = key;
+  payload.revisor_conversation = conversationId;
+  payload.revisor_forked = true;
+  payload.revisor_handoff = handoff ? "usado" : "ausente (crie ~/.local/state/agy-mcp/revisor/handoff.md)";
+  return payload;
 }
 
 /**
@@ -1907,15 +1990,17 @@ const TOOLS = [
   {
     name: "send_revisor",
     description:
-      "Atalho de agy_send para a conversa FIXA de revisão (agy --conversation 1f757cbf-...): " +
-      "manda um turno nela reusando a sessão viva ou reatando pelo conversation_id. " +
+      "Revisor com conversa PRÓPRIA por chamador: a primeira chamada com uma key cria uma " +
+      "conversa nova semeada com o handoff da conversa base (agy --conversation 1f757cbf-...); " +
+      "as seguintes continuam a mesma conversa via agy_send. " +
       "Modelo e effort vêm da conversa e NÃO podem ser alterados (o schema não os expõe; " +
       "se vierem, erro). Ao passar de " +
       `(${REVISOR_CONTEXT_LIMIT} tokens acumulados) a ponte compacta a conversa automaticamente. `,
     inputSchema: {
       type: "object",
       properties: {
-        prompt: { type: "string", description: "Tarefa de revisão. A conversa já tem o histórico do revisor." },
+        prompt: { type: "string", description: "Tarefa de revisão." },
+        key: { type: "string", description: "Identidade do chamador: cada key ganha a SUA conversa de revisor (default: DSH_SESSION_ID, senão o pid da ponte)." },
         cwd: { type: "string", description: "Diretório de trabalho (default: workspace root)." },
         mode: { type: "string", enum: ["read-only", "workspace-write"], description: "workspace-write (default) ou read-only" },
         profile: PROFILE_SCHEMA,
