@@ -12,7 +12,7 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -107,6 +107,54 @@ function writeRevisorState(conversationId, state) {
   } catch (err) {
     log("revisor state write failed:", err.message);
   }
+}
+
+/* Lock por conversa: dois processos de ponte (duas sessões Claude) não podem
+ * rodar turnos na mesma conversa ao mesmo tempo. O lock é um arquivo com pid;
+ * dono morto ou lock com mais de 1h é roubado. */
+function revisorLockPath(conversationId) {
+  return path.join(REVISOR_STATE_DIR, `${safeStateId(conversationId)}.lock`);
+}
+
+function readLockOwner(lockPath) {
+  try { return JSON.parse(readFileSync(lockPath, "utf8")); } catch { return null; }
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+function acquireRevisorLock(conversationId) {
+  mkdirSync(REVISOR_STATE_DIR, { recursive: true, mode: 0o700 });
+  const lockPath = revisorLockPath(conversationId);
+  const body = JSON.stringify({
+    pid: process.pid,
+    host: os.hostname(),
+    started_at: new Date().toISOString(),
+    conversation_id: conversationId,
+  }) + "\n";
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      writeFileSync(fd, body);
+      closeSync(fd);
+      return {
+        path: lockPath,
+        release: () => { try { unlinkSync(lockPath); } catch {} },
+      };
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      const owner = readLockOwner(lockPath);
+      let stale = !owner || !pidAlive(owner.pid);
+      if (!stale) {
+        try { stale = Date.now() - statSync(lockPath).mtimeMs > 60 * 60 * 1000; } catch { stale = true; }
+      }
+      if (!stale) return { busy: true, owner, path: lockPath };
+      try { unlinkSync(lockPath); } catch {}
+    }
+  }
+  return { busy: true, owner: readLockOwner(lockPath), path: lockPath };
 }
 
 const safeStateId = (id) => {
@@ -864,6 +912,8 @@ class AgySession {
   }
 
   finishTurn() {
+    // Turno terminou: solta o lock da conversa para a próxima ponte poder usar.
+    if (this.status !== "running") this.releaseRevisorLock();
     if (this.turnResolve) {
       const r = this.turnResolve;
       this.turnResolve = null;
@@ -1026,7 +1076,15 @@ class AgySession {
     this.finishTurn();
   }
 
+  releaseRevisorLock() {
+    if (!this.revisorLock) return;
+    const lock = this.revisorLock;
+    this.revisorLock = null;
+    try { lock.release(); } catch {}
+  }
+
   close() {
+    this.releaseRevisorLock();
     this.closed = true;
     this.clearIdleTimer();
     this.clearStateWrite();
@@ -1561,6 +1619,25 @@ async function toolSend(args, progressToken) {
   // Sessão do revisor: modelo/effort são os da conversa fixa e não podem ser
   // trocados nem por follow-up (o agy_send genérico permitiria respawn).
   const revisorTarget = Boolean(s?.revisor) || String(args.session_id ?? "").trim() === REVISOR_CONVERSATION;
+  let acquiredLock = null;
+  if (revisorTarget && !s?.revisorLock) {
+    const lock = acquireRevisorLock(REVISOR_CONVERSATION);
+    if (lock.busy) {
+      return {
+        session_id: null,
+        conversation_id: REVISOR_CONVERSATION,
+        status: "busy",
+        mode: s?.mode ?? null,
+        revisor: true,
+        busy: true,
+        lock_file: lock.path,
+        note:
+          "revisor em uso por outra sessão (pid " + (lock.owner?.pid ?? "?") +
+          " desde " + (lock.owner?.started_at ?? "?") + "); a mensagem NÃO foi enfileirada",
+      };
+    }
+    acquiredLock = lock;
+  }
   if (revisorTarget && (args.model !== undefined || args.effort !== undefined)) {
     throw new Error(
       "agy_send: model e effort são fixos nesta conversa (start_revisor); " +
@@ -1573,17 +1650,22 @@ async function toolSend(args, progressToken) {
     // A durable conversation id that is not live here: reattach instead of
     // failing. createSession() sends the message as the first turn.
     const info = describeMissingSession(args.session_id);
-    s = await createSession(
-      {
-        cwd: args.cwd || info.cwd || undefined,
-        mode: args.mode || info.mode || "workspace-write",
-        model: args.model,
-        effort: args.effort,
-        profile: info.profile || args.profile,
-        prompt: String(args.message ?? ""),
-      },
-      { conversationId: String(args.session_id).trim(), revisor: revisorTarget },
-    );
+    try {
+      s = await createSession(
+        {
+          cwd: args.cwd || info.cwd || undefined,
+          mode: args.mode || info.mode || "workspace-write",
+          model: args.model,
+          effort: args.effort,
+          profile: info.profile || args.profile,
+          prompt: String(args.message ?? ""),
+        },
+        { conversationId: String(args.session_id).trim(), revisor: revisorTarget },
+      );
+    } catch (err) {
+      if (acquiredLock) { acquiredLock.release(); acquiredLock = null; }
+      throw err;
+    }
     reattached = {
       reason: "conversation_id was not live in this bridge process; conversation resumed",
       previous_alias: info.known_alias,
@@ -1592,6 +1674,7 @@ async function toolSend(args, progressToken) {
     };
   }
   if (!s) s = needSession(args.session_id);
+  if (acquiredLock) { s.revisorLock = acquiredLock; acquiredLock = null; }
   const wantedModel = typeof args.model === "string" && args.model.trim() ? args.model.trim() : null;
   const wantedEffort = typeof args.effort === "string" && args.effort.trim() ? args.effort.trim() : null;
   if (!reattached && wantedEffort && !EFFORTS.includes(wantedEffort)) {
