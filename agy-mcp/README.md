@@ -29,9 +29,12 @@ claude mcp get agy-gemini   # Connected
 No Desktop, reinicie o app ou abra uma sessão nova; em sessão aberta:
 `/mcp reconnect agy-gemini`.
 
-## start_revisor (conversa fixa com auto-compactação)
+## send_revisor (conversa fixa com auto-compactação)
 
-`start_revisor` é um atalho para UMA conversa que já existe — a do revisor:
+`send_revisor` é um wrapper de **uma linha** sobre `agy_send`: ele só resolve o
+alvo (sessão viva do revisor ou `REVISOR_CONVERSATION`) e repassa prompt/cwd/
+mode/wait. Todo o resto — criar sessão, reatar por `--conversation`, guardar
+estado, compactar — é o caminho normal do `agy_send`.
 
 - conversa: `1f757cbf-edbf-4691-afe2-db3991f41d90` (define `AGY_REVISOR_CONVERSATION`);
 - **modelo e effort não são expostos**: o schema não tem esses campos e, se o
@@ -55,7 +58,7 @@ No Desktop, reinicie o app ou abra uma sessão nova; em sessão aberta:
 |---|---|
 | `agy_start(prompt, cwd?, mode?, model?, effort?, profile?, verify_command?, wait?, wait_seconds?)` | abre **uma** sessão e volta rápido com `session_id` |
 | `agy_start_many(tasks[])` | abre **N sessões em paralelo** numa chamada (máx. 12), cada task pode ter `profile` |
-| `start_revisor(prompt, cwd?, mode?, profile?, wait?, wait_seconds?)` | **conversa fixa de revisão** (`agy --conversation 1f757cbf-…`); não aceita `model`/`effort` (vêm da conversa) e compacta sozinha ao passar de 400k tokens acumulados |
+| `send_revisor(prompt, cwd?, mode?, profile?, wait?, wait_seconds?)` | **wrapper de `agy_send`** para a conversa fixa de revisão (`agy --conversation 1f757cbf-…`); não aceita `model`/`effort` e compacta sozinha ao passar de 400k tokens acumulados |
 | `agy_resume(conversation_id, prompt, ...)` | reata a uma conversa persistida por UUID após restart/crash |
 | `agy_send(session_id, message, model?, effort?, wait?, wait_seconds?)` | follow-up; respawna se fechada por TTL; com `model`/`effort` numa sessão **idle** respawna via `--conversation` (mesmo histórico, flags novas) e devolve `model_change` |
 | `agy_wait(session_id, wait_seconds?)` | bloqueia até o turno terminar (default 10 min, máx. 1h) |

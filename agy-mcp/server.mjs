@@ -1281,23 +1281,33 @@ async function toolStart(args, progressToken) {
 }
 
 /**
- * start_revisor: UMA conversa fixa (REVISOR_CONVERSATION). Diferente de
- * agy_start, não aceita model/effort — eles são os da conversa. Quando o uso
- * acumulado passa de REVISOR_CONTEXT_LIMIT, a ponte compacta a conversa.
+ * send_revisor: wrapper fino de agy_send para a conversa fixa do revisor.
+ * Reusa uma sessão viva do revisor; se não houver, o próprio agy_send reata
+ * pelo conversation_id (createSession com revisor=true). Não aceita
+ * model/effort: o agy_send já recusa quando o alvo é o revisor.
  */
-async function toolStartRevisor(args, progressToken) {
+async function toolSendRevisor(args, progressToken) {
   if (args.model !== undefined || args.effort !== undefined) {
     throw new Error(
-      "start_revisor: model e effort são fixos nesta conversa e não podem ser alterados; " +
-      "remova os campos do chamado (use agy_start para um agente novo).",
+      "send_revisor: model e effort são fixos nesta conversa e não podem ser alterados; " +
+      "remova os campos (use agy_start para um agente novo).",
     );
   }
   if (!args.prompt || !String(args.prompt).trim()) throw new Error("prompt is required");
-  const session = await createSession(args, { conversationId: REVISOR_CONVERSATION, revisor: true });
-  const wait = clampWait(args.wait_seconds, args.wait ? DEFAULT_WAIT_SECONDS : 0, MAX_WAIT_SECONDS);
-  if (wait > 0) await session.waitForTurn(wait, (s) => sendProgress(progressToken, s, "start_revisor"));
-  const payload = session.status !== "running" ? session.resultPayload() : session.statusPayload();
-  return payload;
+  const live = [...sessions.values()].find((s) => s.revisor && !s.closed);
+  // agy_send já trata os dois caminhos (sessão viva ou reatar por conversa).
+  return toolSend(
+    {
+      session_id: live ? live.id : (args.session_id || REVISOR_CONVERSATION),
+      message: String(args.prompt),
+      cwd: args.cwd,
+      mode: args.mode,
+      profile: args.profile,
+      wait: args.wait,
+      wait_seconds: args.wait_seconds,
+    },
+    progressToken,
+  );
 }
 
 /**
@@ -1533,6 +1543,15 @@ async function toolConversations(args) {
 
 async function toolSend(args, progressToken) {
   let s = findLiveSession(args.session_id);
+  // Sessão do revisor: modelo/effort são os da conversa fixa e não podem ser
+  // trocados nem por follow-up (o agy_send genérico permitiria respawn).
+  const revisorTarget = Boolean(s?.revisor) || String(args.session_id ?? "").trim() === REVISOR_CONVERSATION;
+  if (revisorTarget && (args.model !== undefined || args.effort !== undefined)) {
+    throw new Error(
+      "agy_send: model e effort são fixos nesta conversa (start_revisor); " +
+      "não é possível alterá-los. Use agy_start para um agente com outro modelo.",
+    );
+  }
   let reattached = null;
   let modelChange = null;
   if (!s && isConversationId(args.session_id)) {
@@ -1548,7 +1567,7 @@ async function toolSend(args, progressToken) {
         profile: info.profile || args.profile,
         prompt: String(args.message ?? ""),
       },
-      { conversationId: String(args.session_id).trim() },
+      { conversationId: String(args.session_id).trim(), revisor: revisorTarget },
     );
     reattached = {
       reason: "conversation_id was not live in this bridge process; conversation resumed",
@@ -1788,12 +1807,13 @@ const TOOLS = [
     },
   },
   {
-    name: "start_revisor",
+    name: "send_revisor",
     description:
-      "Conversa FIXA de revisão (agy --conversation 1f757cbf-...). Modelo e effort vêm da conversa e " +
-      "NÃO podem ser alterados: o schema não os expõe. Ao passar do teto de contexto " +
-      `(${REVISOR_CONTEXT_LIMIT} tokens acumulados) a ponte compacta a conversa automaticamente. ` +
-      "Use para revisar trabalho sem criar agente novo.",
+      "Atalho de agy_send para a conversa FIXA de revisão (agy --conversation 1f757cbf-...): " +
+      "manda um turno nela reusando a sessão viva ou reatando pelo conversation_id. " +
+      "Modelo e effort vêm da conversa e NÃO podem ser alterados (o schema não os expõe; " +
+      "se vierem, erro). Ao passar de " +
+      `(${REVISOR_CONTEXT_LIMIT} tokens acumulados) a ponte compacta a conversa automaticamente. `,
     inputSchema: {
       type: "object",
       properties: {
@@ -1993,7 +2013,7 @@ async function callTool(name, args, progressToken) {
   switch (name) {
     case "agy_start": return textResult(await toolStart(args, progressToken));
     case "agy_start_many": return textResult(await toolStartMany(args));
-    case "start_revisor": return textResult(await toolStartRevisor(args, progressToken));
+    case "send_revisor": return textResult(await toolSendRevisor(args, progressToken));
     case "agy_resume": return textResult(await toolResume(args, progressToken));
     case "agy_send": return textResult(await toolSend(args, progressToken));
     case "agy_wait": return textResult(await toolWait(args, progressToken));
