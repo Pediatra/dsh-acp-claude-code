@@ -10,6 +10,7 @@
  * Nada aqui escreve em disco.
  */
 import zlib from "node:zlib";
+import { spawn } from "node:child_process";
 
 const INCOMPLETE_FRAME_OPTIONS = Object.freeze({
   finishFlush: zlib.constants.ZSTD_e_flush,
@@ -23,8 +24,45 @@ const INCOMPLETE_FRAME_OPTIONS = Object.freeze({
  *   precisou do fallback ou falhou. `recovered` indica que o fallback
  *   conseguiu produzir algum prefixo.
  */
+/**
+ * Decoda pelo CLI `zstd -dc -`: ele segue TODOS os frames concatenados. O
+ * zlib do Node para no fim do primeiro frame, e o DSH grava um frame por
+ * commit — por isso o log inteiro aparecia como "sem eventos".
+ */
+function decodeWithCli(buffer) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn("zstd", ["-dc", "-"], { stdio: ["pipe", "pipe", "ignore"] });
+    } catch (error) {
+      resolve({ text: "", error });
+      return;
+    }
+    const chunks = [];
+    let spawnError = null;
+    child.on("error", (error) => { spawnError = error; });
+    child.stdout.on("data", (chunk) => chunks.push(chunk));
+    child.on("close", (code) => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      const error = spawnError ?? (code === 0 ? null : new Error(`zstd saiu com ${code}`));
+      resolve({ text, error });
+    });
+    try {
+      child.stdin.end(buffer);
+    } catch (error) {
+      spawnError = error;
+      try { child.kill(); } catch {}
+    }
+  });
+}
+
 export async function decodeZstdBuffer(buffer) {
   if (buffer.length === 0) return { text: "", error: null, recovered: false };
+
+  const cli = await decodeWithCli(buffer);
+  if (cli.text.length > 0) {
+    return { text: cli.text, error: cli.error, recovered: Boolean(cli.error) };
+  }
 
   try {
     const text = zlib
