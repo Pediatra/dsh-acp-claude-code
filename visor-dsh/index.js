@@ -10,6 +10,60 @@
  * o lock.
  */
 import { createSessionStore, SessionNotFoundError } from "./host/store.mjs";
+import { createCodexSource } from "./host/codex.mjs";
+import { createAgySource } from "./host/agy.mjs";
+
+/**
+ * Junta as fontes DSH, Codex e agy. Uma fonte externa quebrada nunca derruba a
+ * listagem das sessões DSH.
+ * @param {{
+ *   dshStore: ReturnType<typeof createSessionStore>,
+ *   codexSource?: ReturnType<typeof createCodexSource>,
+ *   agySource?: ReturnType<typeof createAgySource>,
+ *   log?: (...args: unknown[]) => void,
+ * }} options
+ */
+export function createCompositeStore(options) {
+  const { dshStore, codexSource, agySource } = options;
+  const warn = options.log ?? (() => {});
+  const sources = [
+    { name: "dsh", store: dshStore },
+    { name: "codex", store: codexSource },
+    { name: "agy", store: agySource },
+  ].filter((item) => item.store !== undefined);
+
+  return {
+    root: dshStore.root,
+    async listSessions() {
+      const settled = await Promise.allSettled(sources.map((item) => item.store.listSessions()));
+      const rows = [];
+      for (let index = 0; index < settled.length; index += 1) {
+        const outcome = settled[index];
+        if (outcome.status === "fulfilled") {
+          if (Array.isArray(outcome.value)) rows.push(...outcome.value);
+        } else {
+          warn(`visor-dsh: falha ao listar ${sources[index].name}: ${outcome.reason?.message ?? outcome.reason}`);
+        }
+      }
+      rows.sort((left, right) => {
+        const delta = (right.mtimeMs ?? 0) - (left.mtimeMs ?? 0);
+        return delta !== 0 ? delta : String(left.id).localeCompare(String(right.id));
+      });
+      return rows;
+    },
+    async readSession(id, readOptions) {
+      if (id.startsWith("codex:")) {
+        if (codexSource === undefined) throw new SessionNotFoundError(id);
+        return codexSource.readSession(id, readOptions);
+      }
+      if (id.startsWith("agy:")) {
+        if (agySource === undefined) throw new SessionNotFoundError(id);
+        return agySource.readSession(id, readOptions);
+      }
+      return dshStore.readSession(id, readOptions);
+    },
+  };
+}
 
 export const inject = ["webServer", "connection"];
 
@@ -17,7 +71,6 @@ export const inject = ["webServer", "connection"];
  * @param {import("@deepseek-ai/cordis").Context} ctx
  */
 export function apply(ctx) {
-  const store = createSessionStore();
   const log = (...args) => {
     try {
       ctx.logger?.warn?.(...args);
@@ -25,6 +78,10 @@ export function apply(ctx) {
       // logging nunca deve derrubar a rota
     }
   };
+  const dshStore = createSessionStore();
+  const codexSource = createCodexSource();
+  const agySource = createAgySource();
+  const store = createCompositeStore({ dshStore, codexSource, agySource, log });
 
   ctx.effect(
     () => ctx.webServer.register({
@@ -145,5 +202,6 @@ function parseInteger(value) {
 
 /** @param {string} id */
 function isPlausibleSessionId(id) {
-  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id);
+  if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) return true;
+  return /^(codex|agy):[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id);
 }

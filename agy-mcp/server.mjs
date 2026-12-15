@@ -213,6 +213,7 @@ const safeStateId = (id) => {
 const statePath = (id) => path.join(STATE_SESSIONS_DIR, `${safeStateId(id)}.json`);
 const outputPath = (id) => path.join(STATE_SESSIONS_DIR, `${safeStateId(id)}.out.txt`);
 const toolLogPath = (id) => path.join(STATE_SESSIONS_DIR, `${safeStateId(id)}.tools.jsonl`);
+const eventsPath = (id) => path.join(STATE_SESSIONS_DIR, `${safeStateId(id)}.events.jsonl`);
 
 function writeJsonAtomic(file, value) {
   const tmp = `${file}.${process.pid}.tmp`;
@@ -554,6 +555,14 @@ class AgySession {
     this.idleTimer = null;
     this.stateWriteTimer = null;
     this.lastStateWriteAt = 0;
+    // Normalized append-only event log consumed by the session viewer.
+    this.pendingEvents = [];
+    this.initLogged = false;
+    this.turnActive = false;
+    this.stepTexts = new Map();
+    this.stepReasoning = new Map();
+    this.turnAssistantLogged = false;
+    this.usageLoggedForTurn = false;
   }
 
   spawnProcess() {
@@ -639,6 +648,19 @@ class AgySession {
       this.conversationId = m.conversation_id || this.conversationId;
       this.permissionMode = m.init?.permission_mode || this.permissionMode;
       if (m.init?.model) this.model = m.init.model;
+      if (!this.initLogged && this.conversationId) {
+        this.initLogged = true;
+        this.appendEvent({
+          type: "session/init",
+          time: Date.now(),
+          conversation_id: this.conversationId,
+          model: this.model,
+          cwd: this.cwd,
+          mode: this.mode,
+          permission_mode: this.permissionMode,
+        });
+        this.flushPendingEvents();
+      }
       recordAlias(this);
       this.writeState();
       return;
@@ -660,6 +682,16 @@ class AgySession {
             exit_code: null,
           });
           this.lastTool = { name: u.tool_name, state: u.state, command };
+          this.recordEvent("tool/call", {
+            turn: this.turnCount,
+            step: u.step_index,
+            call_id: `${this.turnCount}:${u.step_index}`,
+            name: u.tool_name,
+            command,
+            paths,
+            parameters: compactToolInput(params),
+            state: u.state,
+          });
           this.recordTool({
             event: "tool_call",
             step_index: u.step_index,
@@ -687,6 +719,17 @@ class AgySession {
             command: active.command,
             exit_code: exitCode,
           };
+          this.recordEvent("tool/result", {
+            turn: this.turnCount,
+            step: u.step_index,
+            call_id: `${this.turnCount}:${u.step_index}`,
+            name: u.tool_name,
+            command: active.command ?? null,
+            exit_code: exitCode,
+            is_error: exitCode !== null && exitCode !== 0,
+            output: typeof output === "string" ? output : JSON.stringify(output),
+            state: u.state,
+          });
           this.recordTool({
             event: "tool_call_update",
             step_index: u.step_index,
@@ -697,8 +740,41 @@ class AgySession {
             output_preview: output.slice(0, 4_000),
           });
         }
-      } else if (u.step_type === "agent_response" && typeof u.text_delta === "string") {
-        this.streamText += u.text_delta;
+      } else if (u.step_type === "agent_response") {
+        if (typeof u.text_delta === "string") {
+          this.streamText += u.text_delta;
+          if (Number.isInteger(u.step_index)) {
+            this.stepTexts.set(u.step_index, (this.stepTexts.get(u.step_index) ?? "") + u.text_delta);
+          }
+        }
+        if (u.state === "DONE") {
+          const stepText = Number.isInteger(u.step_index)
+            ? (this.stepTexts.get(u.step_index) ?? "")
+            : "";
+          if (stepText.trim().length > 0) {
+            this.recordEvent("assistant/text", {
+              turn: this.turnCount,
+              step: u.step_index,
+              text: stepText,
+            });
+            this.turnAssistantLogged = true;
+          }
+        }
+      } else if (u.step_type === "agent_thought" || u.step_type === "reasoning") {
+        const delta = typeof u.text_delta === "string"
+          ? u.text_delta
+          : typeof u.thinking_delta === "string" ? u.thinking_delta : "";
+        if (delta) {
+          if (Number.isInteger(u.step_index)) {
+            this.stepReasoning.set(u.step_index, (this.stepReasoning.get(u.step_index) ?? "") + delta);
+          }
+        }
+        if (u.state === "DONE" && Number.isInteger(u.step_index)) {
+          const text = this.stepReasoning.get(u.step_index) ?? "";
+          if (text.trim().length > 0) {
+            this.recordEvent("reasoning", { turn: this.turnCount, step: u.step_index, text });
+          }
+        }
       }
       if (u.usage) this.usage = u.usage;
       return;
@@ -712,6 +788,39 @@ class AgySession {
       this.denied = r.denied_actions || null;
       const text = this.output || this.streamText || "";
       const denied = Array.isArray(this.denied) ? this.denied : [];
+
+      if (!this.initLogged && this.conversationId) {
+        this.initLogged = true;
+        this.appendEvent({
+          type: "session/init",
+          time: Date.now(),
+          conversation_id: this.conversationId,
+          model: this.model,
+          cwd: this.cwd,
+          mode: this.mode,
+          permission_mode: this.permissionMode,
+        });
+        this.flushPendingEvents();
+      }
+      if (r.status === "SUCCESS" && !this.turnAssistantLogged) {
+        const finalText = r.response || this.output || this.streamText || "";
+        if (String(finalText).trim().length > 0) {
+          this.recordEvent("assistant/text", {
+            turn: this.turnCount,
+            step: null,
+            text: finalText,
+          });
+          this.turnAssistantLogged = true;
+        }
+      }
+      if (r.usage && !this.usageLoggedForTurn) {
+        this.recordEvent("usage", {
+          turn: this.turnCount,
+          model: this.model,
+          usage: r.usage,
+        });
+        this.usageLoggedForTurn = true;
+      }
 
       if (r.status !== "SUCCESS" && this.tryCreditFallback(resultErrorText(r))) {
         return;
@@ -836,6 +945,8 @@ class AgySession {
   }
 
   restartWithFallback(reasonText) {
+    this.logTurnEnd("error", reasonText || this.error || "credit exhaustion");
+    this.initLogged = false;
     const from = this.model;
     const prompt = this.currentPrompt;
     this.router.used_fallback = true;
@@ -883,6 +994,43 @@ class AgySession {
     }, 800);
   }
 
+  /**
+   * Append a normalized event for the session viewer. Events emitted before
+   * the CLI's init supplies the conversation id are buffered and flushed once
+   * that id is known.
+   */
+  appendEvent(event) {
+    try {
+      appendFileSync(eventsPath(this.conversationId), JSON.stringify(event) + "\n", { mode: 0o600 });
+    } catch (err) {
+      log("event log write failed:", err.message);
+    }
+  }
+
+  recordEvent(type, fields = {}) {
+    const event = { type, time: Date.now(), ...fields };
+    if (!this.conversationId) {
+      this.pendingEvents.push(event);
+      return;
+    }
+    this.appendEvent(event);
+  }
+
+  flushPendingEvents() {
+    if (!this.conversationId || this.pendingEvents.length === 0) return;
+    const pending = this.pendingEvents;
+    this.pendingEvents = [];
+    for (const event of pending) this.appendEvent(event);
+  }
+
+  logTurnEnd(kind, detail = "") {
+    if (!this.turnActive) return;
+    this.turnActive = false;
+    const reason = { kind };
+    if (detail) reason.message = String(detail).slice(0, 800);
+    this.recordEvent("turn/end", { turn: this.turnCount, reason });
+  }
+
   /** Persist the state the out-of-band agy-wait command reads. */
   writeState(extra = {}) {
     if (!this.conversationId) return;
@@ -893,6 +1041,7 @@ class AgySession {
         wait_command: `agy-wait ${this.conversationId}`,
         output_file: outputPath(this.conversationId),
         tool_log: toolLogPath(this.conversationId),
+        events_file: eventsPath(this.conversationId),
         shim_pid: process.pid,
         agy_pid: this.proc?.pid ?? null,
         updated_at: new Date().toISOString(),
@@ -977,6 +1126,12 @@ class AgySession {
 
   finishTurn() {
     // Turno terminou: solta o lock da conversa para a próxima ponte poder usar.
+    if (this.turnActive) {
+      if (this.status === "idle") this.logTurnEnd("completed");
+      else if (this.status === "cancelled" || this.status === "closed") {
+        this.logTurnEnd("aborted", this.stopReason || this.status);
+      } else this.logTurnEnd("error", this.error || this.stopReason || this.status);
+    }
     if (this.status !== "running") this.releaseRevisorLock();
     if (this.turnResolve) {
       const r = this.turnResolve;
@@ -1027,6 +1182,16 @@ class AgySession {
     this.stopReason = null;
     this.turnStartedAt = Date.now();
     this.status = "running";
+    this.stepTexts = new Map();
+    this.stepReasoning = new Map();
+    this.turnAssistantLogged = false;
+    this.usageLoggedForTurn = false;
+    this.turnActive = true;
+    this.recordEvent("turn/start", { turn: this.turnCount });
+    this.recordEvent("user/message", {
+      turn: this.turnCount,
+      content: [{ type: "text", text }],
+    });
     if (!keepTurn) {
       this.turnDone = new Promise((resolve) => { this.turnResolve = resolve; });
     }

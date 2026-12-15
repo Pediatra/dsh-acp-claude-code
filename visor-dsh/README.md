@@ -5,6 +5,14 @@ persistidas do DSH dentro da GUI. O visor é read-only; o controle
 (cancelar/retomar) é um plugin companheiro que fala com o shim do `dsh-acp`
 por um socket local. Nada disso disputa o `session.lock` diretamente.
 
+Além das sessões DSH, o visor lê as sessões **Codex** (rollouts
+`~/.codex/sessions/.../*.jsonl`) e **agy** (eventos normalizados gravados pelo
+`agy-mcp` em `~/.local/state/agy-mcp/sessions/<id>.events.jsonl`) que estejam
+vivas ou recentes. Isso também é somente-leitura: o leitor não abre locks, não
+escreve nos logs e só consulta `/proc` para descobrir os PIDs donos. Sessões
+agy antigas sem o log de eventos continuam vivas no visor por um fallback que
+mostra as ferramentas e a última saída disponíveis.
+
 Não é um processo separado e não é um iframe: a página é React, registrada no
 slot `main` com uma entrada em `sidebar.panellist`. Os plugins usam os serviços
 do `webServer`/`connection` que já estão no `dsh web`.
@@ -13,9 +21,10 @@ do `webServer`/`connection` que já estão no `dsh web`.
 
 1. Abra/atualize a GUI já existente: <http://192.168.2.164:3080>.
 2. Clique no ícone de olho **“Visor de sessões”** na barra lateral esquerda.
-3. O filtro **“Só dono externo: dsh acp”** vem marcado: a lista mostra apenas
-   sessões cujo lock está com um processo `dsh acp` (externo a este `dsh web`).
-   Desmarque para ver todas as sessões persistidas.
+3. O filtro **“Só ao vivo: dsh acp, Codex, agy”** vem marcado: a lista mostra
+   as sessões DSH cujo lock está com um processo `dsh acp` (externo a este
+   `dsh web`) e as sessões Codex/agy vivas ou recentes. Desmarque para ver todas
+   as sessões DSH persistidas.
 4. Escolha uma sessão. O cabeçalho mostra `Ao vivo`/`Parado` e o dono
    (`Dono externo: dsh acp (PID ...)` ou `Dono: este dsh web`).
 5. Na sessão selecionada aparecem os controles **Cancelar turno** e
@@ -48,12 +57,14 @@ Os pacotes não têm dependências npm, build script ou pós-instalação. O
 `client.js` é JavaScript puro carregado pelo module loader do Harness; React vem
 do próprio Host Client.
 
-## Filtro “Só dono externo: dsh acp”
+## Filtro “Só ao vivo: dsh acp, Codex, agy”
 
-O campo `owner` vem do scan de `/proc/*/fd` do Host. O filtro exige um dono com
-`label === "dsh acp"` e `pid !== hostPid` (o PID do `dsh web`), ou seja, o ACP
-está segurando o lock, não o próprio web. Sessões já fechadas, sem dono, não
-aparecem com o filtro marcado — desmarque para selecioná-las e usar **Retomar**.
+O campo `owner` vem do scan de `/proc/*/fd` do Host. Para sessões DSH o filtro
+exige um dono com `label === "dsh acp"` e `pid !== hostPid` (o PID do `dsh web`).
+Sessões Codex/agy são incluídas pelo próprio leitor externo, que só devolve
+agentes vivos/recentes. Origem e modelo aparecem no selo de cada linha; sessões
+DSH já fechadas, sem dono, não aparecem com o filtro marcado — desmarque para
+selecioná-las e usar **Retomar**.
 
 ## Controle (cancel/retomar)
 

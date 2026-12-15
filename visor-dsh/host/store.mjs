@@ -29,6 +29,18 @@ const DEFAULT_INDEX_TTL_MS = 5_000;
 const DEFAULT_MAX_STATES = 8;
 const DEFAULT_MAX_STATE_ITEMS = 30_000;
 
+/** @param {object[]|undefined} items */
+function lastAssistantModel(items) {
+  if (!Array.isArray(items)) return null;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item?.kind === "assistant" && typeof item.model === "string" && item.model.length > 0) {
+      return item.model;
+    }
+  }
+  return null;
+}
+
 export class SessionNotFoundError extends Error {
   /** @param {string} id */
   constructor(id) {
@@ -229,6 +241,8 @@ export function createSessionStore(options = {}) {
         owner: owner.length > 0 ? owner : null,
         ownerPids: owner.map((item) => item.pid),
         live: logStat !== undefined && nowMs() - logStat.mtimeMs <= idleMs,
+        source: "deepseek",
+        model: lastAssistantModel(state?.items),
         lastSeq: state?.lastSeq ?? null,
         generation: state?.generation ?? 0,
         empty: state?.loaded === true ? state.items.length === 0 : (logStat?.size ?? 0) === 0,
@@ -442,6 +456,8 @@ export function createSessionStore(options = {}) {
       ownerPids: context.owner.map((item) => item.pid),
       hostPid,
       empty: state.items.length === 0,
+      source: "deepseek",
+      model: lastAssistantModel(state.items),
     };
 
     return { meta, items, reset };

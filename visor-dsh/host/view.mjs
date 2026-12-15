@@ -102,7 +102,7 @@ function summarizeTool(name, args, rawArguments) {
     return "";
   };
 
-  if (name === "bash" || name === "shell") {
+  if (name === "bash" || name === "shell" || name === "run_command") {
     const description = pick("description");
     const command = pick("command");
     const summary = description || oneLine(command.split("\n")[0] ?? "", 220);
@@ -125,6 +125,15 @@ function summarizeTool(name, args, rawArguments) {
     return clip(path && pattern ? `${pattern}  ·  ${path}` : pattern || path || oneLine(rawArguments, 220), LIMITS.toolSummary).text;
   }
 
+  if (name === "exec" || name === "code") {
+    // Codex code-mode custom_tool_call: input is JavaScript, usually with
+    // `cmd: "..."` or `tools.exec_command({ cmd: ... })`.
+    const source = typeof rawArguments === "string" ? rawArguments : "";
+    const match = /(?:cmd|command|CommandLine)\s*:\s*(["'`])([^"'`]+)\1/u.exec(source);
+    if (match) return clip(oneLine(match[2], 220), LIMITS.toolSummary).text;
+    return clip(oneLine(source, 220), LIMITS.toolSummary).text;
+  }
+
   if (name === "web_fetch") return clip(pick("url") || oneLine(rawArguments, 220), LIMITS.toolSummary).text;
   if (name === "web_search") return clip(pick("query") || oneLine(rawArguments, 220), LIMITS.toolSummary).text;
   if (name === "skill") return clip(pick("name") || oneLine(rawArguments, 220), LIMITS.toolSummary).text;
@@ -134,6 +143,8 @@ function summarizeTool(name, args, rawArguments) {
   const fallback = pick(
     "description",
     "command",
+    "CommandLine",
+    "cmd",
     "query",
     "path",
     "file_path",
@@ -156,7 +167,7 @@ function summarizeTool(name, args, rawArguments) {
 function toolInput(name, args, rawArguments) {
   const a = args ?? {};
   let value = "";
-  if (name === "bash" || name === "shell") {
+  if (name === "bash" || name === "shell" || name === "run_command") {
     value = nonEmptyString(a.command);
   } else if (name === "read" || name === "write" || name === "edit" || name === "apply_patch") {
     value = nonEmptyString(a.file_path) || nonEmptyString(a.path);
@@ -292,6 +303,21 @@ export function itemForEvent(event, context = {}) {
         truncated: output.truncated,
         outputLength: output.length,
         images: parts.images,
+      };
+    }
+
+    case "usage": {
+      const usage = data.usage !== null && typeof data.usage === "object" ? data.usage : {};
+      const number = (value) => (Number.isFinite(value) ? value : null);
+      const total = number(usage.total_tokens) ?? number(data.totalTokens);
+      return {
+        ...base("usage"),
+        model: nonEmptyString(data.model) || null,
+        totalTokens: total,
+        inputTokens: number(usage.input_tokens),
+        outputTokens: number(usage.output_tokens),
+        reasoningTokens: number(usage.thinking_tokens) ?? number(usage.reasoning_output_tokens),
+        cacheReadTokens: number(usage.cache_read_tokens) ?? number(usage.cached_input_tokens),
       };
     }
 

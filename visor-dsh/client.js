@@ -20,6 +20,11 @@ window.__ModuleLoader__.load({
       "title": "Session viewer",
       "subtitle": "Follow persisted DSH sessions without touching their lock.",
       "list.title": "Sessions",
+      "origin.deepseek": "DeepSeek",
+      "origin.codex": "Codex",
+      "origin.agy": "agy",
+      "usage.label": "{model} · {count} tokens",
+      "usage.tokens": "{count} tokens",
       "list.close": "Close",
       "list.count": "Sessions: {count}",
       "list.search": "Filter by directory, title or id",
@@ -28,10 +33,10 @@ window.__ModuleLoader__.load({
       "list.empty": "No sessions found.",
       "list.emptyHint": "The viewer looks for <DSH_HOME>/sessions/*/*/.",
       "list.error": "Could not list sessions.",
-      "filter.acpOnly": "Only external owner: dsh acp",
+      "filter.acpOnly": "Only live agents: dsh acp, Codex, agy",
       "filter.showAll": "Show all sessions",
-      "filter.emptyAcp": "No session with external owner dsh acp right now.",
-      "filter.emptyAcpHint": "The ACP bridge may be starting or between turns. Show all to browse the persisted sessions.",
+      "filter.emptyAcp": "No live agent right now.",
+      "filter.emptyAcpHint": "The ACP bridge, Codex or agy may be between turns. Show all to browse the persisted sessions.",
       "list.noLog": "no log yet",
       "list.owner": "owner {pid}",
       "list.live": "live",
@@ -118,6 +123,7 @@ window.__ModuleLoader__.load({
       "tool.noOutput": "[no textual output]",
       "images.note": "{count} image(s)",
       "notice.degraded": "The decoder recovered only a prefix of the log. The last good state is kept and reading resumes when the file grows.",
+      "notice.fallback": "This session started before the normalized event log. Showing the available tool calls and last output.",
       "markdown.copy": "Copy",
       "markdown.copied": "Copied",
       "markdown.code": "Code",
@@ -131,6 +137,11 @@ window.__ModuleLoader__.load({
       "title": "Visor de sessões",
       "subtitle": "Acompanhe sessões persistidas do DSH sem tocar no lock delas.",
       "list.title": "Sessões",
+      "origin.deepseek": "DeepSeek",
+      "origin.codex": "Codex",
+      "origin.agy": "agy",
+      "usage.label": "{model} · {count} tokens",
+      "usage.tokens": "{count} tokens",
       "list.close": "Fechar",
       "list.count": "Sessões: {count}",
       "list.search": "Filtrar por diretório, título ou id",
@@ -139,10 +150,10 @@ window.__ModuleLoader__.load({
       "list.empty": "Nenhuma sessão encontrada.",
       "list.emptyHint": "O visor procura em <DSH_HOME>/sessions/*/*/.",
       "list.error": "Não foi possível listar as sessões.",
-      "filter.acpOnly": "Só dono externo: dsh acp",
+      "filter.acpOnly": "Só ao vivo: dsh acp, Codex, agy",
       "filter.showAll": "Mostrar todas as sessões",
-      "filter.emptyAcp": "Nenhuma sessão com dono externo dsh acp agora.",
-      "filter.emptyAcpHint": "A ponte ACP pode estar iniciando ou entre turnos. Mostre todas para navegar pelas sessões persistidas.",
+      "filter.emptyAcp": "Nenhum agente vivo agora.",
+      "filter.emptyAcpHint": "A ponte ACP, o Codex ou o agy podem estar entre turnos. Mostre todas para navegar pelas sessões persistidas.",
       "list.noLog": "sem log ainda",
       "list.owner": "dono {pid}",
       "list.live": "ao vivo",
@@ -229,6 +240,7 @@ window.__ModuleLoader__.load({
       "tool.noOutput": "[sem saída textual]",
       "images.note": "{count} imagem(ns)",
       "notice.degraded": "O decoder recuperou apenas um prefixo do log. O último estado bom é mantido e a leitura continua quando o arquivo crescer.",
+      "notice.fallback": "Esta sessão começou antes do log de eventos normalizado. Mostrando as ferramentas e a última saída disponíveis.",
       "markdown.copy": "Copiar",
       "markdown.copied": "Copiado",
       "markdown.code": "Código",
@@ -351,6 +363,22 @@ window.__ModuleLoader__.load({
         font-size: 11px; line-height: 17px; white-space: nowrap;
       }
       .visor-badge.is-live { color: var(--dsw-alias-state-success-primary); border-color: var(--dsw-alias-state-success-primary); }
+      .visor-badge.is-deepseek { color: var(--dsw-alias-brand-primary); border-color: var(--dsw-alias-brand-primary); }
+      .visor-badge.is-codex { color: var(--dsw-alias-state-success-primary); border-color: var(--dsw-alias-state-success-primary); }
+      .visor-badge.is-agy { color: var(--dsw-alias-state-idle-primary); border-color: var(--dsw-alias-state-idle-primary); }
+      .visor-origin {
+        display: inline-flex; align-items: center; padding: 0 5px; border-radius: 4px;
+        background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary);
+        font-size: 9.5px; line-height: 15px; font-weight: 600;
+      }
+      .visor-origin.is-deepseek { color: var(--dsw-alias-brand-primary); }
+      .visor-origin.is-codex { color: var(--dsw-alias-state-success-primary); }
+      .visor-origin.is-agy { color: var(--dsw-alias-state-idle-primary); }
+      .visor-session-model {
+        max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        font-size: 10px; opacity: .85;
+      }
+      .visor-usage { display: flex; justify-content: flex-end; margin: 3px 0 5px; font-size: 10.5px; }
       .visor-badge.is-stopped { color: var(--dsw-alias-label-secondary); }
       .visor-badge.is-owner { color: var(--dsw-alias-state-warn-primary); border-color: var(--dsw-alias-state-warn-primary); }
       .visor-badge.is-error { color: var(--dsw-alias-state-error-primary); border-color: var(--dsw-alias-state-error-primary); }
@@ -764,6 +792,22 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function sourceOf(session) {
+      const source = session?.source;
+      return source === "codex" || source === "agy" ? source : "deepseek";
+    }
+
+    function isLiveAgent(session, hostPid) {
+      const source = sourceOf(session);
+      if (source !== "deepseek") return true;
+      return isExternalAcpOwner(session, hostPid);
+    }
+
+    function formatCount(value) {
+      if (!Number.isFinite(value)) return "—";
+      try { return new Intl.NumberFormat().format(value); } catch { return String(value); }
+    }
+
     function ownerSummary(owner, hostPid) {
       if (!Array.isArray(owner) || owner.length === 0) return null;
       const external = owner.filter((item) => item.pid !== hostPid);
@@ -988,6 +1032,8 @@ window.__ModuleLoader__.load({
       h("span", { className: "visor-session-title" }, title),
       h("span", { className: "visor-session-path" }, session.cwd ?? session.dirName),
       h("span", { className: "visor-session-meta" },
+        h("span", { className: `visor-origin is-${sourceOf(session)}` }, t(`origin.${sourceOf(session)}`)),
+        session.model ? h("span", { className: "visor-session-model visor-mono" }, session.model) : null,
         h("span", { className: "visor-session-id" }, shortId(session.id)),
         h("span", null, formatRelative(session.mtimeMs, t)),
         h("span", null, formatBytes(session.logSize)),
@@ -1128,6 +1174,15 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function UsageRow({ item, t }) {
+      if (!Number.isFinite(item.totalTokens)) return null;
+      const count = formatCount(item.totalTokens);
+      const label = item.model
+        ? t("usage.label", { model: item.model, count })
+        : t("usage.tokens", { count });
+      return h("div", { className: "visor-usage" }, h("span", { className: "visor-muted" }, label));
+    }
+
     function TurnBlock({ turn, isLast, live, t }) {
       const status = turn.end
         ? turnState(turn.end.reasonKind)
@@ -1144,6 +1199,8 @@ window.__ModuleLoader__.load({
         } else if (item.kind === "tool_call") {
           const result = item.callId ? turn.results.get(item.callId) : undefined;
           items.push(h(ToolCard, { key: `t-${item.seq}`, item, result, t, live }));
+        } else if (item.kind === "usage") {
+          items.push(h(UsageRow, { key: `usage-${item.seq}`, item, t }));
         } else if (item.kind === "tool_result") {
           if (!item.callId || !turn.calls.has(item.callId)) {
             items.push(h("div", { key: `r-${item.seq}`, className: "visor-item" },
@@ -1437,6 +1494,7 @@ window.__ModuleLoader__.load({
                   strokeLinecap: "round", "aria-hidden": true, focusable: "false",
                   style: { display: "block" },
                 }, h("path", { d: "M4 6h16M4 12h16M4 18h16" }))),
+                h(Badge, { tone: sourceOf(meta) }, t(`origin.${sourceOf(meta)}`)),
                 h(LiveBadge, { meta, t }),
                 h(OwnerBadge, { meta, t }),
                 meta.truncated ? h(Badge, { tone: "owner" }, t("status.truncated")) : null,
@@ -1451,6 +1509,7 @@ window.__ModuleLoader__.load({
                 ? h("span", null, t("meta.lastEvent", { time: formatTime(meta.lastEventTime) }))
                 : null,
               meta.partialLine && meta.live ? h("span", null, t("status.partial")) : null,
+              meta.model ? h("span", { className: "visor-mono" }, meta.model) : null,
             ),
             h(ControlBar, { meta, t }),
             hasReadError
@@ -1461,6 +1520,9 @@ window.__ModuleLoader__.load({
               : null,
             feed.error
               ? h("div", { className: "visor-notice is-error" }, `${t("feed.error")} ${feed.error}`)
+              : null,
+            meta.fallback
+              ? h("div", { className: "visor-notice is-warn" }, t("notice.fallback"))
               : null,
           )
           : null,
@@ -1532,7 +1594,7 @@ window.__ModuleLoader__.load({
       const [sideOpen, setSideOpen] = React.useState(() => selectedId === null);
 
       const acpFiltered = React.useMemo(
-        () => sessionsState.sessions.filter((session) => isExternalAcpOwner(session, sessionsState.hostPid)),
+        () => sessionsState.sessions.filter((session) => isLiveAgent(session, sessionsState.hostPid)),
         [sessionsState.sessions, sessionsState.hostPid],
       );
       const eligible = acpOnly ? acpFiltered : sessionsState.sessions;

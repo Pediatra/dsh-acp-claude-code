@@ -26,6 +26,11 @@ test("client.js registra main e sidebar.panellist no locale visor-dsh", async ()
   assert.match(code, /require\("@deepseek-ai\/dsh-client-ui-primitives"\)/u);
   assert.match(code, /h\(MarkdownText, \{ text, labels \}\)/u);
   assert.match(code, /"markdown\.copy": "Copiar"/u);
+  assert.match(code, /"origin\.codex": "Codex"/u);
+  assert.match(code, /"origin\.agy": "agy"/u);
+  assert.match(code, /"usage\.label": "\{model\} · \{count\} tokens"/u);
+  assert.match(code, /function isLiveAgent\(session, hostPid\)/u);
+  assert.match(code, /function UsageRow\(\{ item, t \}\)/u);
   assert.match(code, /"list\.close": "Fechar"/u);
   assert.match(code, /useClipboardCopy\(item\.text\)/u);
   assert.match(code, /className: "visor-copy-button"/u);

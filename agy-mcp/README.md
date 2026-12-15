@@ -108,7 +108,11 @@ O shim grava `~/.local/state/agy-mcp/sessions/<uuid>.json` e `.out.txt`; o
 No agy, pastas graváveis viram `--bind` e caminhos proibidos viram `--tmpfs`
 (ficam ocultos). `silent: true` não revela as listas no prompt, mas o `bwrap`
 continua aplicando. O log de tools fica em `<uuid>.tools.jsonl` com comando,
-saída e exit code; o resultado devolve só contagem e arquivos mudados.
+saída e exit code; o resultado devolve só contagem e arquivos mudados. O log
+normalizado para o visor fica em `<uuid>.events.jsonl`, em ordem append-only,
+com `turn/start`, `user/message`, `assistant/text`, `reasoning`, `tool/call`,
+`tool/result`, `usage` e `turn/end`; o state `.json` aponta para ele em
+`events_file`.
 
 `verify_command` roda no `cwd` no fim do turno; se falhar, o erro volta ao
 agente e ele tenta de novo até `verify_retries`. `agy_verify` faz o mesmo sob
