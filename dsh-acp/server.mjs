@@ -7,9 +7,9 @@
  * Workspace-write by default (sandboxed to cwd); use mode="read-only" for analysis.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { realpathSync } from "node:fs";
+import { realpathSync, readlinkSync } from "node:fs";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -155,6 +155,22 @@ function extractToolCommand(input) {
     if (typeof input[key] === "string") return input[key];
   }
   return null;
+}
+
+/** O comando menciona `path` com fronteira de caminho (não como prefixo de nome). */
+function commandMentionsPath(command, path) {
+  if (!command || !path) return false;
+  let from = 0;
+  for (;;) {
+    const idx = command.indexOf(path, from);
+    if (idx < 0) return false;
+    const before = idx === 0 ? "" : command[idx - 1];
+    const after = command[idx + path.length] || "";
+    const okBefore = before === "" || /[\s'"=;(|&]/.test(before);
+    const okAfter = after === "" || after === "/" || /[\s'"),;|&]/.test(after);
+    if (okBefore && okAfter) return true;
+    from = idx + path.length;
+  }
 }
 
 function extractToolPaths(input) {
@@ -326,6 +342,134 @@ let nextSession = 1;
 const SESSION_PREFIX = (process.env.DSH_ACP_SESSION_PREFIX || Math.random().toString(36).slice(2, 6))
   .replace(/[^a-z0-9]/gi, "")
   .slice(0, 6) || "x";
+
+/* ------------------------------------------------------------------ */
+/* Lock alheio no session.lock (dsh web ou outro ACP)                  */
+/* ------------------------------------------------------------------ */
+
+// O DSH segura um flock POSIX em session.lock enquanto a sessão é residida
+// por outro processo (o dsh web, por exemplo). O resume falha com o genérico
+// "Internal error Session ID". Aqui achamos o dono pelo /proc e, quando é o
+// dsh web, reiniciamos o serviço (o kernel solta o lock quando o processo
+// morre); quando é outro ACP, mandamos SIGTERM. Depois o resume é repetido.
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Todos os session.lock que um PID segura (via /proc/<pid>/fd). */
+function locksHeldByPid(pid) {
+  const out = [];
+  try {
+    for (const fd of readdirSync(`/proc/${pid}/fd`)) {
+      let target;
+      try { target = readlinkSync(`/proc/${pid}/fd/${fd}`); } catch { continue; }
+      if (/\/session\.lock$/.test(target)) out.push(target);
+    }
+  } catch {}
+  return [...new Set(out)];
+}
+
+function sessionLockInfo(sessionId) {
+  const root = path.join(HOME, ".dsh", "sessions");
+  let lockPath = null;
+  try {
+    for (const ws of readdirSync(root, { withFileTypes: true })) {
+      if (!ws.isDirectory()) continue;
+      const candidate = path.join(root, ws.name, sessionId, "session.lock");
+      if (existsSync(candidate)) { lockPath = candidate; break; }
+    }
+  } catch {
+    return null;
+  }
+  if (!lockPath) return null;
+  let owner = null;
+  try {
+    for (const entry of readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      let fds;
+      try { fds = readdirSync(`/proc/${entry}/fd`); } catch { continue; }
+      for (const fd of fds) {
+        let target;
+        try { target = readlinkSync(`/proc/${entry}/fd/${fd}`); } catch { continue; }
+        if (target !== lockPath) continue;
+        let comm = "";
+        let cmd = "";
+        try { comm = readFileSync(`/proc/${entry}/comm`, "utf8").trim(); } catch {}
+        try { cmd = readFileSync(`/proc/${entry}/cmdline`, "utf8").replace(/\0/g, " ").trim(); } catch {}
+        owner = { pid: Number(entry), comm, cmd };
+        break;
+      }
+      if (owner) break;
+    }
+  } catch {}
+  return { lockPath, owner };
+}
+
+function writeDshWebTokenFile() {
+  try {
+    const logPath = path.join(HOME, ".local", "state", "dsh", "web.log");
+    const log = readFileSync(logPath, "utf8");
+    const match = log.match(/token=([A-Za-z0-9_-]+)/g);
+    if (!match || match.length === 0) return;
+    const token = match[match.length - 1].slice("token=".length);
+    const out = path.join(HOME, ".local", "state", "dsh", "token-atual.txt");
+    writeFileSync(out, `https://vmi3113774.tailc0cd32.ts.net:9443/?token=${token}\n`, { mode: 0o600 });
+  } catch {}
+}
+
+async function releaseForeignSessionLock(sessionId, owner, ownPid = null) {
+  if (!owner) return { ok: true, action: "none" };
+  if (ownPid && owner.pid === ownPid) {
+    return { ok: false, error: `o próprio processo (${owner.pid}) segura o lock` };
+  }
+  const cmd = owner.cmd || "";
+  if (/\bdsh\b.*\bweb\b/.test(cmd)) {
+    // NÃO reiniciar o web se ele estiver servindo outras sessões: o restart
+    // derruba todos os turnos/streams do processo, não só esta sessão.
+    const held = locksHeldByPid(owner.pid);
+    const others = held.filter((lockPath) => !lockPath.includes(`/${sessionId}/`));
+    if (others.length > 0) {
+      return {
+        ok: false,
+        error:
+          `o dsh web (PID ${owner.pid}) segura ${held.length} sessão(ões) ao mesmo tempo; ` +
+          "reiniciá-lo derrubaria as outras — feche a sessão no web (ou pare o web) e tente de novo",
+        heldSessions: held.map((lockPath) => lockPath.split("/").slice(-2, -1)[0]),
+      };
+    }
+    log(`resume: sessão ${sessionId} presa pelo dsh web (PID ${owner.pid}); reiniciando dsh-web`);
+    try {
+      execFileSync("systemctl", ["--user", "restart", "dsh-web"], { timeout: 30_000, stdio: "ignore" });
+    } catch (err) {
+      return { ok: false, error: `systemctl restart dsh-web: ${err.message}` };
+    }
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
+      const now = sessionLockInfo(sessionId);
+      if (!now?.owner) {
+        writeDshWebTokenFile();
+        return { ok: true, action: "restarted-web" };
+      }
+      await sleepMs(300);
+    }
+    return { ok: false, error: "lock ainda preso depois de reiniciar o dsh web" };
+  }
+  if (/dsh.*--profile\s+acp/.test(cmd)) {
+    log(`resume: sessão ${sessionId} presa por outro ACP (PID ${owner.pid}); encerrando`);
+    try { process.kill(owner.pid, "SIGTERM"); } catch (err) {
+      return { ok: false, error: `kill ${owner.pid}: ${err.message}` };
+    }
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const now = sessionLockInfo(sessionId);
+      if (!now?.owner) return { ok: true, action: "killed-acp" };
+      await sleepMs(300);
+    }
+    return { ok: false, error: "lock ainda preso depois do SIGTERM no ACP" };
+  }
+  return { ok: false, error: `dono do lock: ${owner.comm} (PID ${owner.pid})` };
+}
 
 class AcpSession {
   constructor({ mode, cwd, effort = DEFAULT_EFFORT, effortRequested = false, resumeSessionId = null, profile = null }) {
@@ -646,8 +790,16 @@ class AcpSession {
     const command = extractToolCommand(input) || "";
     const paths = extractToolPaths(input);
     for (const path of forbidden) {
-      if (command.includes(path)) return path;
-      if (paths.some((candidate) => candidate === path || candidate.startsWith(path + "/"))) return path;
+      const base = path.length > 1 ? path.replace(/\/+$/, "") : path;
+      // Caminho proibido casa pelo DIRETÓRIO, não por prefixo de texto:
+      // `.../tec_cor` NÃO pode casar `.../tec_cor_bateria` (bug que cancelou a
+      // autópsia da cor várias vezes).
+      const sameOrInside = (candidate) => {
+        const clean = candidate.length > 1 ? candidate.replace(/\/+$/, "") : candidate;
+        return clean === base || clean.startsWith(base + "/");
+      };
+      if (paths.some(sameOrInside)) return base;
+      if (commandMentionsPath(command, base)) return base;
     }
     return null;
   }
@@ -703,15 +855,30 @@ class AcpSession {
     this.idleTimer.unref?.();
   }
 
+  async resumeWithTakeover() {
+    const params = { sessionId: this.resumeSessionId, cwd: this.cwd, mcpServers: [] };
+    try {
+      return await this.request("session/resume", params, INIT_TIMEOUT_MS);
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (!/Session ID|already owned|Internal error|in use/i.test(msg)) throw err;
+      const info = sessionLockInfo(this.resumeSessionId);
+      if (!info?.owner) throw err;
+      log(`resume: conflito (${msg}); lock com ${info.owner.comm} PID ${info.owner.pid}`);
+      const freed = await releaseForeignSessionLock(this.resumeSessionId, info.owner, this.proc?.pid ?? null);
+      if (!freed.ok) {
+        throw new Error(`${msg} [sessão presa por ${info.owner.comm} PID ${info.owner.pid}: ${freed.error}]`);
+      }
+      log(`resume: lock liberado (${freed.action}); repetindo session/resume`);
+      return await this.request("session/resume", params, INIT_TIMEOUT_MS);
+    }
+  }
+
   async init({ configure = true } = {}) {
     await this.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, INIT_TIMEOUT_MS);
     let state;
     if (this.resumeSessionId) {
-      state = await this.request(
-        "session/resume",
-        { sessionId: this.resumeSessionId, cwd: this.cwd, mcpServers: [] },
-        INIT_TIMEOUT_MS,
-      );
+      state = await this.resumeWithTakeover();
       this.sessionId = this.resumeSessionId;
     } else {
       state = await this.request("session/new", { cwd: this.cwd, mcpServers: [] }, INIT_TIMEOUT_MS);
