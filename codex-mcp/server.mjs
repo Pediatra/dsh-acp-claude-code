@@ -462,6 +462,18 @@ class CodexSession {
       });
       return;
     }
+    if (itemType === "custom_tool_call") {
+      // O code-mode do Codex emite `custom_tool_call` (ex.: exec com
+      // tools.write_stdin); sem isso a sessão ficava com tools=0 enquanto
+      // trabalhava.
+      this.recordTool({
+        title: item.name || "custom_tool_call",
+        command: item.input ?? item.arguments ?? null,
+        status: phase,
+        exit_code: null,
+      });
+      return;
+    }
     if (itemType === "mcp_tool_call" || itemType === "web_search" || itemType === "collab_tool_call") {
       this.recordTool({
         title: itemType,
@@ -478,9 +490,12 @@ class CodexSession {
       : null;
     if (existing) {
       Object.assign(existing, entry);
+      this.writeState();
       return;
     }
     this.toolCalls.push({ ...entry, at: nowIso() });
+    // Estado ao vivo: o painel/aguardar lê o arquivo durante o turno.
+    if (this.threadId) this.writeState();
   }
 
   noteError(message) {
