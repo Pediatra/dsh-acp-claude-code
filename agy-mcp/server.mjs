@@ -585,6 +585,21 @@ class AgySession {
       if (this.proc !== proc) return;
       this.stderrTail = (this.stderrTail + d).slice(-8192);
       log("agy stderr:", d.trim());
+      // O CLI do agy às vezes morre com erro de invariante do executor
+      // ("expected pending tool step ... CORTEX_STEP_STATUS_CANCELED") e fica
+      // pendurado segurando a conversa sem emitir result. Sem isso a sessão
+      // fica "running" para sempre e o agy-wait espera horas.
+      if (/agent executor error|expected pending tool step|CORTEX_STEP_STATUS_CANCELED/i.test(String(d))) {
+        if (this.status === "running") {
+          this.status = "error";
+          this.stopReason = "executor_error";
+          this.error = `agy executor error: ${String(d).trim().slice(0, 300)}`;
+          this.writeOutput();
+          this.writeState();
+          this.finishTurn();
+          this.close().catch(() => {});
+        }
+      }
     });
     proc.on("error", (e) => {
       if (this.proc === proc) this.fail(e);
