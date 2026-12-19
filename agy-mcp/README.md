@@ -48,6 +48,18 @@ O agy não permite fork real (o histórico vive no backend: copiar o `.db` dá
   conversas novas **e retomadas**; `AGY_REVISOR_MODEL` sobrescreve, e
   `AGY_REVISOR_MODEL=""` volta ao default do CLI; a conversa base mantém o dela;
 - compactação em 400k é por conversa (`~/.local/state/agy-mcp/revisor/<id>.json`).
+- fallback de cota: se o agy reportar cota/créditos esgotados (Neon sem cota,
+  `INSUFFICIENT_G1_CREDITS_BALANCE`, "out of credits", "quota exceeded", 429…),
+  o revisor passa automaticamente para o **Codex CLI** com
+  **`gpt-6.3-astra` (effort `high`)** por padrão (`AGY_REVISOR_FALLBACK_MODEL` /
+  `AGY_REVISOR_FALLBACK_EFFORT` sobrescrevem; `AGY_REVISOR_FALLBACK_MODEL=""`
+  desliga). Cada `key` ganha uma thread Codex própria em `forks.json`
+  (`codex_thread_id`), semeada com o handoff na primeira vez e retomada com
+  `codex exec resume` nas seguintes; o resultado sai no mesmo `session_id`
+  (`agy_wait`/`agy_status` funcionam, `revisor_backend: "codex"` no payload).
+  Depois de `AGY_REVISOR_FALLBACK_TTL_MINUTES` (default 60) o `send_revisor`
+  volta a tentar o primário; se ele responder, `primary_down_until` é limpo.
+  As flags `model`/`effort` do chamador continuam proibidas.
 
 - conversa: `1f757cbf-edbf-4691-afe2-db3991f41d90` (define `AGY_REVISOR_CONVERSATION`);
 - **modelo e effort não são expostos**: o schema não tem esses campos e, se o

@@ -89,6 +89,21 @@ const REVISOR_CONTEXT_LIMIT = Math.max(1_000, Number(process.env.AGY_REVISOR_CON
 // Modelo do revisor: neon-high em TODAS as conversas do send_revisor (novas e
 // retomadas). AGY_REVISOR_MODEL="" volta a usar o default do CLI.
 const REVISOR_MODEL = process.env.AGY_REVISOR_MODEL === "" ? null : (process.env.AGY_REVISOR_MODEL || "gemini-4-neon-high");
+// Fallback do revisor quando a cota do modelo primário (o Neon da conversa)
+// acaba: o revisor passa a rodar no Codex CLI com outro modelo, numa thread
+// própria por key. Desligue com AGY_REVISOR_FALLBACK_MODEL="".
+const REVISOR_FALLBACK_MODEL = process.env.AGY_REVISOR_FALLBACK_MODEL === ""
+  ? null
+  : (process.env.AGY_REVISOR_FALLBACK_MODEL || "gpt-6.3-astra");
+const REVISOR_FALLBACK_EFFORT = process.env.AGY_REVISOR_FALLBACK_EFFORT || "high";
+// Depois deste tempo, send_revisor volta a tentar o modelo primário.
+const REVISOR_FALLBACK_TTL_MS = Math.max(1, Number(process.env.AGY_REVISOR_FALLBACK_TTL_MINUTES || 60) || 60) * 60_000;
+const CODEX = (() => {
+  const explicit = process.env.AGY_REVISOR_FALLBACK_CODEX;
+  if (explicit) return explicit;
+  const local = path.join(HOME, ".local", "bin", "codex");
+  return existsSync(local) ? local : "codex";
+})();
 const REVISOR_STATE_DIR = path.join(STATE_DIR, "revisor");
 const REVISOR_HANDOFF = path.join(REVISOR_STATE_DIR, "handoff.md");
 const REVISOR_FORKS = path.join(REVISOR_STATE_DIR, "forks.json");
@@ -120,6 +135,19 @@ function writeRevisorForks(forks) {
   } catch (err) {
     log("revisor forks write failed:", err.message);
   }
+}
+
+/** Merge fields into one key's fork record without clobbering concurrent writes. */
+function updateRevisorFork(key, patch) {
+  const forks = readRevisorForks();
+  const current = forks[key] || {
+    conversation_id: null,
+    base: REVISOR_CONVERSATION,
+    created_at: new Date().toISOString(),
+  };
+  forks[key] = { ...current, ...patch };
+  writeRevisorForks(forks);
+  return forks[key];
 }
 
 // Uma key só pode ter UM fork sendo criado por vez: duas chamadas concorrentes
@@ -284,6 +312,25 @@ const CREDIT_EXHAUSTED_RE = new RegExp([
 
 function isCreditExhaustion(text) {
   return CREDIT_EXHAUSTED_RE.test(String(text || ""));
+}
+
+// O revisor cai para o Codex também em mensagens de "quota/limite" que não
+// batem no regex de créditos do agy (ex.: limite do plano do modelo Gemini).
+const REVISOR_QUOTA_RE = new RegExp([
+  CREDIT_EXHAUSTED_RE.source,
+  "(?:hit|reach|reached|exceed|exceeded|exceeds)[^\\n]{0,40}(?:quota|limit)",
+  "(?:quota|usage|plan|rate)[^\\n]{0,30}(?:limit|exceed|exhaust|reached)",
+  "usage limit",
+  "limit[^\\n]{0,20}(?:reached|exceeded)",
+  "out of credits?",
+  "no credits?",
+  "credits?[^\\n]{0,20}(?:ran out|exhaust|deplet|empty|0)",
+  "429",
+  "too many requests",
+].join("|"), "i");
+
+function isRevisorQuotaExhaustion(text) {
+  return REVISOR_QUOTA_RE.test(String(text || ""));
 }
 
 function resultErrorText(result) {
@@ -510,7 +557,7 @@ const SESSION_PREFIX = (process.env.AGY_SESSION_PREFIX || Math.random().toString
   .slice(0, 6) || "x";
 
 class AgySession {
-  constructor({ mode, modeRequested, cwd, model, modelRequested = null, modelNote = null, effort, effortSource = "default", conversationId = null, profile = null, router = null, revisor = false }) {
+  constructor({ mode, modeRequested, cwd, model, modelRequested = null, modelNote = null, effort, effortSource = "default", conversationId = null, profile = null, router = null, revisor = false, revisorKey = null, revisorSeededPrompt = false }) {
     this.id = `g${SESSION_PREFIX}-${nextSession++}`;
     this.mode = mode;
     this.modeRequested = modeRequested || mode;
@@ -523,6 +570,12 @@ class AgySession {
     this.effortSource = effortSource;
     this.profile = profile;
     this.revisor = Boolean(revisor);
+    this.backend = "agy";
+    this.revisorKey = revisorKey;
+    this.revisorSeededPrompt = Boolean(revisorSeededPrompt);
+    this.fallbackActive = false;
+    this.codexThreadId = null;
+    this.codexRun = null;
     this.contextLimit = REVISOR_CONTEXT_LIMIT;
     this.contextTokens = this.revisor ? Number(readRevisorState(conversationId).context_tokens || 0) : 0;
     this.compactions = this.revisor ? Number(readRevisorState(conversationId).compactions || 0) : 0;
@@ -822,6 +875,9 @@ class AgySession {
         this.usageLoggedForTurn = true;
       }
 
+      if (r.status !== "SUCCESS" && this.tryRevisorFallback(resultErrorText(r))) {
+        return;
+      }
       if (r.status !== "SUCCESS" && this.tryCreditFallback(resultErrorText(r))) {
         return;
       }
@@ -866,6 +922,102 @@ class AgySession {
       this.finishTurn();
       if (this.revisor) this.maybeCompactRevisor();
     }
+  }
+
+  /**
+   * Fallback do revisor: quando o CLI do agy reporta cota/créditos esgotados
+   * (o Neon da conversa), a mesma sessão continua no Codex CLI com o modelo e
+   * effort de fallback, numa thread própria por key, e o resultado é entregue
+   * no mesmo session_id (agy_wait/agy_status funcionam normalmente).
+   */
+  tryRevisorFallback(reasonText) {
+    if (!this.revisor || !REVISOR_FALLBACK_MODEL || this.fallbackActive) return false;
+    const combined = `${reasonText || ""}\n${this.stderrTail || ""}`;
+    if (!isRevisorQuotaExhaustion(combined)) return false;
+    this.startRevisorCodexFallback(reasonText || combined);
+    return true;
+  }
+
+  startRevisorCodexFallback(reasonText) {
+    if (this.fallbackActive) return;
+    this.fallbackActive = true;
+    this.backend = "codex";
+    const primary = this.model || REVISOR_MODEL || "primário";
+    this.modelNote = `fallback: ${primary} sem cota; usando ${REVISOR_FALLBACK_MODEL} (effort ${REVISOR_FALLBACK_EFFORT})`;
+    const prompt = this.currentPrompt || "";
+    const key = this.revisorKey || `conversation-${this.conversationId || "desconhecida"}`;
+    // Mata o agy sem deixar o exit handler marcar erro; a sessão fica viva.
+    this.cancelled = true;
+    try { this.proc?.kill("SIGKILL"); } catch {}
+    this.proc = null;
+    this.buf = "";
+    this.stderrTail = "";
+    this.error = null;
+    this.stopReason = null;
+    this.output = "";
+    this.streamText = "";
+    this.usage = null;
+    log(`revisor fallback (${key}): ${String(reasonText || "credit exhaustion").replace(/\s+/g, " ").slice(0, 160)} -> ${REVISOR_FALLBACK_MODEL} (${REVISOR_FALLBACK_EFFORT})`);
+    try {
+      updateRevisorFork(key, { primary_down_until: Date.now() + REVISOR_FALLBACK_TTL_MS });
+    } catch (err) { log("revisor fork update failed:", err.message); }
+    const run = runCodexRevisorTurn({
+      key,
+      prompt,
+      cwd: this.cwd,
+      mode: this.mode,
+      alreadySeeded: Boolean(this.revisorSeededPrompt),
+      onThreadId: (tid) => {
+        if (!tid) return;
+        this.codexThreadId = tid;
+        try {
+          updateRevisorFork(key, {
+            codex_thread_id: tid,
+            primary_down_until: Date.now() + REVISOR_FALLBACK_TTL_MS,
+          });
+        } catch (err) { log("revisor fork update failed:", err.message); }
+      },
+    });
+    this.codexRun = run;
+    run.promise.then((r) => {
+      if (this.closed) return;
+      this.codexThreadId = r.threadId || this.codexThreadId;
+      this.model = REVISOR_FALLBACK_MODEL;
+      this.modelRequested = REVISOR_FALLBACK_MODEL;
+      this.effort = REVISOR_FALLBACK_EFFORT;
+      this.effortSource = "fallback-model";
+      this.output = r.text || "";
+      this.streamText = this.output;
+      this.usage = r.usage || null;
+      if (r.ok && this.output.trim()) {
+        this.status = "idle";
+        this.error = null;
+        this.stopReason = null;
+      } else {
+        this.status = "error";
+        this.error = r.error || "codex revisor fallback failed";
+        this.stopReason = "fallback_error";
+      }
+      if (this.codexThreadId) {
+        try {
+          updateRevisorFork(key, {
+            codex_thread_id: this.codexThreadId,
+            primary_down_until: Date.now() + REVISOR_FALLBACK_TTL_MS,
+          });
+        } catch (err) { log("revisor fork update failed:", err.message); }
+      }
+      this.writeOutput();
+      this.writeState();
+      this.finishTurn();
+    }).catch((err) => {
+      if (this.closed) return;
+      this.status = "error";
+      this.error = err?.message || String(err);
+      this.stopReason = "fallback_error";
+      this.writeOutput();
+      this.writeState();
+      this.finishTurn();
+    });
   }
 
   /**
@@ -1116,6 +1268,7 @@ class AgySession {
   fail(err) {
     if (this.status === "error") return;
     const message = err?.message || String(err);
+    if (this.tryRevisorFallback(message)) return;
     if (this.tryCreditFallback(message)) return;
     this.status = "error";
     this.error = message;
@@ -1163,6 +1316,7 @@ class AgySession {
 
   startTurn(text, { internal = false, keepTurn = false } = {}) {
     if (this.status === "running") throw new Error("session is busy; wait for the current turn");
+    this.fallbackActive = false;
     if (!internal) {
       this.emptyRetryUsed = false;
       this.retryNote = null;
@@ -1246,6 +1400,7 @@ class AgySession {
       empty_retry_used: this.emptyRetryUsed,
       retry_note: this.retryNote,
       revisor: this.revisor || undefined,
+      revisor_backend: this.revisor ? (this.backend || "agy") : undefined,
       context_tokens: this.revisor ? this.contextTokens : undefined,
       context_limit: this.revisor ? this.contextLimit : undefined,
       compactions: this.revisor ? this.compactions : undefined,
@@ -1297,6 +1452,7 @@ class AgySession {
     this.cancelled = true;
     this.clearStateWrite();
     try { this.proc?.kill("SIGKILL"); } catch {}
+    try { this.codexRun?.cancel(); } catch {}
     this.proc = null;
     this.status = "cancelled";
     this.stopReason = "cancelled";
@@ -1323,7 +1479,416 @@ class AgySession {
     this.writeOutput();
     this.writeState();
     try { this.proc?.kill("SIGKILL"); } catch {}
+    try { this.codexRun?.cancel(); } catch {}
     this.proc = null;
+    this.finishTurn();
+  }
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Revisor fallback: Codex CLI (quando o Neon fica sem cota)          */
+/* ------------------------------------------------------------------ */
+
+function buildRevisorCodexSeed({ key, prompt, alreadySeeded = false }) {
+  const fork = readRevisorForks()[key] || {};
+  const threadId = fork.codex_thread_id || null;
+  if (threadId) return { threadId, input: String(prompt) };
+  const note = `[Fallback do revisor: o modelo primário está sem cota; esta conversa está rodando em ${REVISOR_FALLBACK_MODEL} (effort ${REVISOR_FALLBACK_EFFORT})${fork.conversation_id ? "; o histórico anterior com o Neon não está disponível aqui" : ""}. Use o handoff e a mensagem atual.]`;
+  const handoff = revisorHandoff();
+  const base = alreadySeeded
+    ? String(prompt)
+    : `${handoff ? handoff + "\n\n---\n\n" : ""}${String(prompt)}`;
+  return { threadId: null, input: `${note}\n\n${base}` };
+}
+
+/**
+ * Roda um turno do revisor no `codex exec` (modelo/effort de fallback) e
+ * resolve com { ok, text, error, usage, threadId }. O thread_id é persistido
+ * pelo caller em forks.json para os próximos turnos usarem `exec resume`.
+ */
+function runCodexRevisorTurn({ key, prompt, cwd, mode, alreadySeeded = false, onThreadId }) {
+  const { threadId: initialThreadId, input } = buildRevisorCodexSeed({ key, prompt, alreadySeeded });
+  let threadId = initialThreadId;
+  const args = ["exec"];
+  if (initialThreadId) args.push("resume", initialThreadId);
+  args.push("--json", "--skip-git-repo-check");
+  const sandbox = mode === "workspace-write" ? "workspace-write" : "read-only";
+  args.push("-c", `sandbox_mode="${sandbox}"`);
+  args.push("-c", 'approval_policy="never"');
+  if (REVISOR_FALLBACK_MODEL) args.push("-m", REVISOR_FALLBACK_MODEL);
+  if (REVISOR_FALLBACK_EFFORT) args.push("-c", `model_reasoning_effort="${REVISOR_FALLBACK_EFFORT}"`);
+  args.push("-");
+
+  let resolvePromise;
+  const promise = new Promise((resolve) => { resolvePromise = resolve; });
+  let settled = false;
+  let buf = "";
+  let stderr = "";
+  let text = "";
+  let usage = null;
+  let error = null;
+  let child;
+  try {
+    child = spawn(CODEX, args, {
+      cwd,
+      env: { ...process.env, NO_COLOR: "1" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } catch (err) {
+    resolvePromise({ ok: false, text: "", error: err.message || String(err), usage: null, threadId });
+    return { promise, cancel: () => {}, pid: null };
+  }
+  const finish = (result) => {
+    if (settled) return;
+    settled = true;
+    resolvePromise(result);
+  };
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buf += chunk;
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      let ev;
+      try { ev = JSON.parse(line); } catch { continue; }
+      if (ev.type === "thread.started" && ev.thread_id) {
+        threadId = ev.thread_id;
+        try { onThreadId?.(threadId); } catch {}
+      } else if (ev.type === "item.completed" && ev.item) {
+        if (ev.item.type === "agent_message" && typeof ev.item.text === "string") {
+          text += (text ? "\n" : "") + ev.item.text;
+        } else if (ev.item.type === "error") {
+          error = ev.item.message || error || "codex item error";
+        }
+      } else if (ev.type === "turn.completed" && ev.usage) {
+        const u = ev.usage;
+        usage = {
+          input_tokens: u.input_tokens || 0,
+          output_tokens: u.output_tokens || 0,
+          total_tokens: (u.input_tokens || 0) + (u.output_tokens || 0),
+          cache_read_tokens: u.cached_input_tokens || 0,
+          reasoning_tokens: u.reasoning_output_tokens || 0,
+        };
+      } else if (ev.type === "turn.failed") {
+        error = ev.error?.message || ev.message || error || "codex turn failed";
+      } else if (ev.type === "error") {
+        error = ev.message || ev.error?.message || error || "codex error";
+      }
+    }
+  });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-4000); });
+  try { child.stdin.on("error", () => {}); } catch {}
+  child.on("error", (err) => {
+    finish({ ok: false, text, error: err.message || String(err), usage, threadId });
+  });
+  child.on("close", (code, signal) => {
+    if (settled) return;
+    let err = error;
+    if (!err && code !== 0) err = stderr.trim().slice(-500) || `codex exited (code=${code} signal=${signal})`;
+    if (!err && !text.trim()) err = "codex returned empty text";
+    finish({
+      ok: !err && Boolean(text.trim()),
+      text: text.trim(),
+      error: err || null,
+      usage,
+      threadId,
+      exitCode: code,
+    });
+  });
+  try {
+    child.stdin.write(input);
+    child.stdin.end();
+  } catch {}
+  return {
+    promise,
+    pid: child.pid,
+    cancel: () => { settled = true; try { child.kill("SIGKILL"); } catch {} },
+  };
+}
+
+class CodexRevisorSession {
+  constructor({ key, cwd, mode, modeRequested, profile = null, fork = null }) {
+    this.id = `g${SESSION_PREFIX}-${nextSession++}`;
+    this.backend = "codex";
+    this.kind = "codex-revisor";
+    this.revisor = true;
+    this.revisorKey = key;
+    this.mode = mode;
+    this.modeRequested = modeRequested || mode;
+    this.cwd = cwd;
+    this.profile = profile;
+    this.model = REVISOR_FALLBACK_MODEL;
+    this.modelRequested = REVISOR_FALLBACK_MODEL;
+    this.modelNote = `fallback do revisor: ${REVISOR_MODEL || "modelo da conversa"} sem cota; usando ${REVISOR_FALLBACK_MODEL} (effort ${REVISOR_FALLBACK_EFFORT})`;
+    this.effort = REVISOR_FALLBACK_EFFORT;
+    this.effortSource = "fallback-model";
+    this.router = null;
+    this.conversationId = fork?.conversation_id || null;
+    this.codexThreadId = fork?.codex_thread_id || null;
+    this.contextLimit = REVISOR_CONTEXT_LIMIT;
+    this.contextTokens = this.conversationId ? Number(readRevisorState(this.conversationId).context_tokens || 0) : 0;
+    this.compactions = this.conversationId ? Number(readRevisorState(this.conversationId).compactions || 0) : 0;
+    this.lastCompaction = this.conversationId ? readRevisorState(this.conversationId).last_compaction ?? null : null;
+    this.compacting = false;
+    this.status = "idle";
+    this.permissionMode = null;
+    this.output = "";
+    this.streamText = "";
+    this.usage = null;
+    this.error = null;
+    this.stopReason = null;
+    this.denied = null;
+    this.lastTool = null;
+    this.toolCalls = [];
+    this.turnCount = 0;
+    this.currentPrompt = null;
+    this.turnStartedAt = null;
+    this.turnDone = null;
+    this.turnResolve = null;
+    this.cancelled = false;
+    this.closed = false;
+    this.revisorLock = null;
+    this.turnActive = false;
+    this.codexRun = null;
+  }
+
+  elapsedSeconds() {
+    return this.turnStartedAt ? Math.max(0, Math.round((Date.now() - this.turnStartedAt) / 1000)) : 0;
+  }
+
+  toolSummary() {
+    return { count: 0, by_status: {}, changed_files: [], changed_files_truncated: false, log: null };
+  }
+
+  stateId() {
+    return this.conversationId || this.codexThreadId || this.id;
+  }
+
+  basePayload() {
+    return {
+      session_id: this.id,
+      conversation_id: this.conversationId,
+      codex_thread_id: this.codexThreadId || undefined,
+      status: this.status,
+      mode: this.mode,
+      cwd: this.cwd,
+      model: this.model,
+      model_requested: this.modelRequested,
+      model_note: this.modelNote,
+      router: this.router,
+      effort: this.effort,
+      effort_source: this.effortSource,
+      profile: profileSummary(this.profile),
+      closed: this.closed,
+      elapsed_seconds: this.elapsedSeconds(),
+      stop_reason: this.stopReason,
+      last_tool: this.lastTool,
+      output_chars: (this.output || this.streamText).length,
+      usage: this.usage,
+      denied_actions: this.denied,
+      error: this.error,
+      revisor: true,
+      revisor_backend: "codex",
+      context_tokens: this.contextTokens,
+      context_limit: this.contextLimit,
+      compactions: this.compactions,
+      compacting: this.compacting,
+      last_compaction: this.lastCompaction,
+      wait_command: null,
+      state_file: statePath(this.stateId()),
+    };
+  }
+
+  statusPayload() {
+    const p = this.basePayload();
+    p.has_result = this.output.length > 0 || this.streamText.length > 0;
+    if (this.status !== "running") {
+      const text = this.output || this.streamText;
+      if (text.length > 0) {
+        const max = 400;
+        p.output_preview = text.length > max ? text.slice(0, max) : text;
+        if (text.length > max) p.output_preview_truncated = true;
+      }
+    }
+    return p;
+  }
+
+  resultPayload(maxChars = 20_000) {
+    const p = this.basePayload();
+    const text = this.output || this.streamText;
+    p.output = text.length > maxChars ? text.slice(0, maxChars) : text;
+    p.truncated = text.length > maxChars;
+    p.tool_calls_count = 0;
+    p.tool_calls_by_status = {};
+    p.changed_files = [];
+    p.changed_files_truncated = false;
+    p.tool_log = null;
+    p.has_result = text.length > 0;
+    return p;
+  }
+
+  writeOutput() {
+    const id = this.conversationId || this.codexThreadId;
+    if (!id) return;
+    try {
+      writeFileSync(outputPath(id), this.output || this.streamText || "", { mode: 0o600 });
+    } catch (err) {
+      log("output write failed:", err.message);
+    }
+  }
+
+  writeState() {
+    const id = this.stateId();
+    if (!id) return;
+    try {
+      writeJsonAtomic(statePath(id), {
+        ...this.basePayload(),
+        wait_command: `agy-wait ${id}`,
+        output_file: outputPath(id),
+        tool_log: toolLogPath(id),
+        events_file: eventsPath(id),
+        shim_pid: process.pid,
+        agy_pid: this.codexRun?.pid ?? null,
+        updated_at: new Date().toISOString(),
+      });
+    } catch (err) {
+      log("state write failed:", err.message);
+    }
+  }
+
+  startTurn(text) {
+    if (this.status === "running") throw new Error("session is busy; wait for the current turn");
+    this.closed = false;
+    this.cancelled = false;
+    this.currentPrompt = text;
+    this.turnCount += 1;
+    this.output = "";
+    this.streamText = "";
+    this.usage = null;
+    this.error = null;
+    this.stopReason = null;
+    this.denied = null;
+    this.turnStartedAt = Date.now();
+    this.status = "running";
+    this.turnActive = true;
+    this.turnDone = new Promise((resolve) => { this.turnResolve = resolve; });
+    try {
+      updateRevisorFork(this.revisorKey, { primary_down_until: Date.now() + REVISOR_FALLBACK_TTL_MS });
+    } catch (err) { log("revisor fork update failed:", err.message); }
+    const key = this.revisorKey;
+    const run = runCodexRevisorTurn({
+      key,
+      prompt: text,
+      cwd: this.cwd,
+      mode: this.mode,
+      alreadySeeded: false,
+      onThreadId: (tid) => {
+        if (!tid) return;
+        this.codexThreadId = tid;
+        try {
+          updateRevisorFork(key, {
+            codex_thread_id: tid,
+            primary_down_until: Date.now() + REVISOR_FALLBACK_TTL_MS,
+          });
+        } catch (err) { log("revisor fork update failed:", err.message); }
+      },
+    });
+    this.codexRun = run;
+    run.promise.then((r) => {
+      if (this.cancelled || this.closed) { this.finishTurn(); return; }
+      this.codexThreadId = r.threadId || this.codexThreadId;
+      this.output = r.text || "";
+      this.streamText = this.output;
+      this.usage = r.usage || null;
+      if (r.ok && this.output.trim()) {
+        this.status = "idle";
+        this.error = null;
+      } else {
+        this.status = "error";
+        this.error = r.error || "codex revisor fallback failed";
+        this.stopReason = "fallback_error";
+      }
+      if (this.codexThreadId) {
+        try {
+          updateRevisorFork(key, {
+            codex_thread_id: this.codexThreadId,
+            primary_down_until: Date.now() + REVISOR_FALLBACK_TTL_MS,
+          });
+        } catch (err) { log("revisor fork update failed:", err.message); }
+      }
+      this.writeOutput();
+      this.writeState();
+      this.finishTurn();
+    }).catch((err) => {
+      if (this.cancelled || this.closed) { this.finishTurn(); return; }
+      this.status = "error";
+      this.error = err?.message || String(err);
+      this.stopReason = "fallback_error";
+      this.writeOutput();
+      this.writeState();
+      this.finishTurn();
+    });
+    this.writeState();
+  }
+
+  async waitForTurn(seconds, onTick) {
+    if (!this.turnDone || seconds <= 0) return;
+    const deadline = Date.now() + seconds * 1000;
+    while (this.turnDone) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
+      await Promise.race([
+        this.turnDone,
+        new Promise((r) => setTimeout(r, Math.min(remaining, PROGRESS_INTERVAL_MS))),
+      ]);
+      if (!this.turnDone || Date.now() >= deadline) return;
+      onTick?.(this);
+    }
+  }
+
+  releaseRevisorLock() {
+    if (!this.revisorLock) return;
+    const lock = this.revisorLock;
+    this.revisorLock = null;
+    try { lock.release(); } catch {}
+  }
+
+  finishTurn() {
+    if (this.turnActive) {
+      this.turnActive = false;
+    }
+    if (this.status !== "running") this.releaseRevisorLock();
+    if (this.turnResolve) {
+      const r = this.turnResolve;
+      this.turnResolve = null;
+      this.turnDone = null;
+      r();
+    }
+  }
+
+  cancel() {
+    this.cancelled = true;
+    try { this.codexRun?.cancel(); } catch {}
+    this.status = "cancelled";
+    this.stopReason = "cancelled";
+    this.writeOutput();
+    this.writeState();
+    this.finishTurn();
+  }
+
+  close() {
+    this.releaseRevisorLock();
+    this.closed = true;
+    this.cancelled = true;
+    this.status = "closed";
+    this.stopReason = "closed";
+    try { this.codexRun?.cancel(); } catch {}
+    this.writeOutput();
+    this.writeState();
     this.finishTurn();
   }
 }
@@ -1406,7 +1971,7 @@ function sendProgress(progressToken, session, label) {
   });
 }
 
-async function createSession(args, { conversationId = null, revisor = false, newConversation = false } = {}) {
+async function createSession(args, { conversationId = null, revisor = false, newConversation = false, revisorKey = null } = {}) {
   const modeRequested = normalizeMode(args.mode);
   let mode = modeRequested;
   if (mode === "workspace-write" && !ALLOW_WRITE) {
@@ -1431,6 +1996,8 @@ async function createSession(args, { conversationId = null, revisor = false, new
       conversationId: newConversation ? null : (conversationId || REVISOR_CONVERSATION),
       profile,
       revisor: true,
+      revisorKey,
+      revisorSeededPrompt: Boolean(newConversation),
     });
     sessions.set(session.id, session);
     try {
@@ -1591,6 +2158,112 @@ async function toolStart(args, progressToken) {
  * as seguintes continuam aquela conversa via agy_send. Modelo/effort seguem
  * fixos e não são aceitos.
  */
+async function sendRevisorAgyTurn(args, key, fork, progressToken) {
+  const conversationId = fork?.conversation_id;
+  const live = [...sessions.values()].find(
+    (s) => s.revisor && s.backend !== "codex" && !s.closed && s.conversationId === conversationId,
+  );
+  const lock = live?.revisorLock || acquireRevisorLock(REVISOR_CONVERSATION);
+  if (lock.busy) {
+    return {
+      session_id: null,
+      conversation_id: conversationId || REVISOR_CONVERSATION,
+      status: "busy",
+      mode: args.mode ? normalizeMode(args.mode) : null,
+      revisor: true,
+      busy: true,
+      lock_file: lock.path,
+      note:
+        "revisor em uso por outra sessão (pid " + (lock.owner?.pid ?? "?") +
+        " desde " + (lock.owner?.started_at ?? "?") + "); a mensagem NÃO foi enfileirada",
+    };
+  }
+  if (live && live.status === "running") {
+    live.revisorKey = key;
+    if (!live.revisorLock) live.revisorLock = lock;
+    else lock.release?.();
+    return { ...live.statusPayload(), busy: true, note: "a turn is still in flight; this message was NOT queued." };
+  }
+  let session = live;
+  try {
+    if (!session) {
+      session = await createSession(
+        { cwd: args.cwd, mode: args.mode, profile: args.profile, prompt: String(args.prompt) },
+        { conversationId, revisor: true, revisorKey: key },
+      );
+    } else {
+      session.revisorKey = key;
+      session.startTurn(String(args.prompt));
+    }
+  } catch (err) {
+    if (!live?.revisorLock) lock.release?.();
+    throw err;
+  }
+  if (!session.revisorLock) session.revisorLock = lock;
+  const wait = clampWait(args.wait_seconds, args.wait ? DEFAULT_WAIT_SECONDS : 0, MAX_WAIT_SECONDS);
+  if (wait > 0) await session.waitForTurn(wait, (s) => sendProgress(progressToken, s, "send_revisor"));
+  const payload = session.status !== "running" ? session.resultPayload() : session.statusPayload();
+  payload.revisor_key = key;
+  payload.revisor_conversation = conversationId;
+  payload.revisor_forked = false;
+  return payload;
+}
+
+async function sendRevisorCodex(args, key, fork, progressToken) {
+  const prompt = String(args.prompt);
+  const live = [...sessions.values()].find(
+    (s) => s.revisor && s.kind === "codex-revisor" && s.revisorKey === key && !s.closed,
+  );
+  const lock = live?.revisorLock || acquireRevisorLock(REVISOR_CONVERSATION);
+  if (lock.busy) {
+    return {
+      session_id: null,
+      conversation_id: fork?.conversation_id || null,
+      status: "busy",
+      mode: args.mode ? normalizeMode(args.mode) : null,
+      revisor: true,
+      revisor_backend: "codex",
+      busy: true,
+      lock_file: lock.path,
+      note:
+        "revisor em uso por outra sessão (pid " + (lock.owner?.pid ?? "?") +
+        " desde " + (lock.owner?.started_at ?? "?") + "); a mensagem NÃO foi enfileirada",
+    };
+  }
+  if (live && live.status === "running") {
+    if (!live.revisorLock) live.revisorLock = lock;
+    else lock.release?.();
+    return { ...live.statusPayload(), busy: true, note: "a turn is still in flight; this message was NOT queued." };
+  }
+  let session = live;
+  const created = !session;
+  try {
+    if (created) {
+      const cwd = resolveCwd(args.cwd);
+      const modeRequested = normalizeMode(args.mode);
+      let mode = modeRequested;
+      if (mode === "workspace-write" && !ALLOW_WRITE) mode = "read-only";
+      const profile = normalizeProfile(args.profile, cwd);
+      session = new CodexRevisorSession({ key, cwd, mode, modeRequested, profile, fork });
+      sessions.set(session.id, session);
+    }
+    session.startTurn(prompt);
+  } catch (err) {
+    if (created && session) sessions.delete(session.id);
+    if (!live?.revisorLock) lock.release?.();
+    throw err;
+  }
+  if (!session.revisorLock) session.revisorLock = lock;
+  const wait = clampWait(args.wait_seconds, args.wait ? DEFAULT_WAIT_SECONDS : 0, MAX_WAIT_SECONDS);
+  if (wait > 0) await session.waitForTurn(wait, (s) => sendProgress(progressToken, s, "send_revisor"));
+  const payload = session.status !== "running" ? session.resultPayload() : session.statusPayload();
+  payload.revisor_key = key;
+  payload.revisor_conversation = fork?.conversation_id || session.codexThreadId || null;
+  payload.revisor_forked = false;
+  payload.revisor_backend = "codex";
+  return payload;
+}
+
 async function toolSendRevisor(args, progressToken) {
   if (args.model !== undefined || args.effort !== undefined) {
     throw new Error(
@@ -1603,73 +2276,44 @@ async function toolSendRevisor(args, progressToken) {
   const forks = readRevisorForks();
   const fork = forks[key];
 
+  // Fallback ativo (Codex) para esta key: a cota do modelo primário acabou.
+  if (fork?.primary_down_until && Date.now() < Number(fork.primary_down_until) && REVISOR_FALLBACK_MODEL) {
+    return sendRevisorCodex(args, key, fork, progressToken);
+  }
+
   if (fork?.conversation_id) {
-    const live = [...sessions.values()].find(
-      (s) => s.revisor && !s.closed && s.conversationId === fork.conversation_id,
-    );
-    const payload = await toolSend(
-      {
-        session_id: live ? live.id : fork.conversation_id,
-        message: String(args.prompt),
-        revisor_hint: true,
-        cwd: args.cwd,
-        mode: args.mode,
-        profile: args.profile,
-        wait: args.wait,
-        wait_seconds: args.wait_seconds,
-      },
-      progressToken,
-    );
-    payload.revisor_key = key;
-    payload.revisor_conversation = fork.conversation_id;
-    payload.revisor_forked = false;
+    const payload = await sendRevisorAgyTurn(args, key, fork, progressToken);
+    if (payload && payload.revisor_backend !== "codex" && payload.status === "idle" && fork.primary_down_until) {
+      try { updateRevisorFork(key, { primary_down_until: 0 }); } catch {}
+    }
     return payload;
   }
 
   // Primeiro uso desta key: conversa nova, semeada com o handoff.
   if (revisorPending.has(key)) {
-    // Outra chamada da mesma key já está criando o fork: usa o dela.
-    const pendingConv = await revisorPending.get(key);
-    if (pendingConv) {
-      const payload = await toolSend(
-        {
-          session_id: pendingConv,
-          message: String(args.prompt),
-          cwd: args.cwd,
-          mode: args.mode,
-          profile: args.profile,
-          wait: args.wait,
-          wait_seconds: args.wait_seconds,
-        },
-        progressToken,
-      );
-      payload.revisor_key = key;
-      payload.revisor_conversation = pendingConv;
-      payload.revisor_forked = false;
-      return payload;
-    }
+    // Outra chamada da mesma key já está criando o fork: espera e refaz o
+    // roteamento com o estado atualizado (agy ou fallback Codex).
+    await revisorPending.get(key).catch(() => null);
+    return toolSendRevisor(args, progressToken);
   }
   const handoff = revisorHandoff();
   const seeded = handoff ? `${handoff}\n\n---\n\n${String(args.prompt)}` : String(args.prompt);
   const creation = (async () => {
     const session = await createSession(
       { ...args, prompt: seeded },
-      { revisor: true, newConversation: true },
+      { revisor: true, newConversation: true, revisorKey: key },
     );
-    // Registra ANTES de esperar o turno: se o turno demora (ou falha), a key
-    // já aponta para o fork e a próxima chamada continua a mesma conversa.
     const conversationId = await waitForConversation(session);
     if (conversationId) {
-      forks[key] = {
+      updateRevisorFork(key, {
         conversation_id: conversationId,
         base: REVISOR_CONVERSATION,
-        created_at: new Date().toISOString(),
-      };
-      writeRevisorForks(forks);
+        created_at: readRevisorForks()[key]?.created_at || new Date().toISOString(),
+      });
     }
     return { session, conversationId };
   })();
-  revisorPending.set(key, creation.then((r) => r.conversationId).catch(() => null));
+  revisorPending.set(key, creation.then((r) => r.conversationId || r.session?.codexThreadId || null).catch(() => null));
   let created;
   try {
     created = await creation;
@@ -1681,7 +2325,7 @@ async function toolSendRevisor(args, progressToken) {
   if (wait > 0) await session.waitForTurn(wait, (s) => sendProgress(progressToken, s, "send_revisor"));
   const payload = session.status !== "running" ? session.resultPayload() : session.statusPayload();
   payload.revisor_key = key;
-  payload.revisor_conversation = conversationId;
+  payload.revisor_conversation = conversationId || payload.codex_thread_id || null;
   payload.revisor_forked = true;
   payload.revisor_handoff = handoff ? "usado" : "ausente (crie ~/.local/state/agy-mcp/revisor/handoff.md)";
   return payload;
@@ -1920,6 +2564,9 @@ async function toolConversations(args) {
 
 async function toolSend(args, progressToken) {
   let s = findLiveSession(args.session_id);
+  if (s?.revisor && s.backend === "codex") {
+    throw new Error("esta sessão é o revisor em fallback (Codex); use send_revisor para continuar a conversa do revisor.");
+  }
   // Sessão do revisor: modelo/effort são os da conversa fixa e não podem ser
   // trocados nem por follow-up (o agy_send genérico permitiria respawn).
   const revisorTarget = Boolean(s?.revisor) || String(args.session_id ?? "").trim() === REVISOR_CONVERSATION;
@@ -2216,7 +2863,11 @@ const TOOLS = [
       "as seguintes continuam a mesma conversa via agy_send. " +
       "Modelo e effort vêm da conversa e NÃO podem ser alterados (o schema não os expõe; " +
       "se vierem, erro). Ao passar de " +
-      `(${REVISOR_CONTEXT_LIMIT} tokens acumulados) a ponte compacta a conversa automaticamente. `,
+      `(${REVISOR_CONTEXT_LIMIT} tokens acumulados) a ponte compacta a conversa automaticamente. ` +
+      (REVISOR_FALLBACK_MODEL
+        ? `Se a cota do modelo primário acabar, cai automaticamente para ${REVISOR_FALLBACK_MODEL} (effort ${REVISOR_FALLBACK_EFFORT}) no Codex CLI, ` +
+          "numa thread de fallback por key (o modelo/effort continuam fixos). "
+        : ""),
     inputSchema: {
       type: "object",
       properties: {
